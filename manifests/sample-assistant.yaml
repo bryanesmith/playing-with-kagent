@@ -1,0 +1,25 @@
+# A minimal kagent 1.0 agent: an AgentTemplate (model + prompt)
+# and an Agent that runs it on the default Harness.
+# Prerequisite: `kagent install` (creates the Harness and ModelConfig).
+apiVersion: api.kagent.dev/v1alpha3
+kind: AgentTemplate
+metadata:
+  name: sample-assistant
+  namespace: kagent
+spec:
+  description: A concise general-purpose assistant
+  modelConfig:
+    name: default-model-config
+  systemPrompt: "You are a concise, helpful assistant."
+---
+apiVersion: api.kagent.dev/v1alpha3
+kind: Agent
+metadata:
+  name: sample-assistant
+  namespace: kagent
+spec:
+  template:
+    ref:
+      name: sample-assistant
+  harnessRef:
+    name: kagent-default
