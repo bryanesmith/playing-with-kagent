@@ -3,6 +3,17 @@
 **Outcome:** kagent 1.0 runs on a local kind cluster, and you can chat
 with an agent from the `kagent` CLI. Free, and a rehearsal before EKS.
 
+## Important concepts
+A runnable kagent 1.0 agent is three resources (`api.kagent.dev/v1alpha3`):
+
+| Resource | Defines | Source |
+|---|---|---|
+| AgentTemplate | Portable **behavior**: model (via ModelConfig), system prompt, tools, skills | You |
+| Agent | **Pairs** a template (`ref` or `inline`) with a Harness. This is the thing you chat with | You |
+| Harness | The **runtime**: container image, WorkerPool, snapshot location | `kagent install` (`kagent-default`) |
+
+The ModelConfig the template points at also comes from `kagent install`.
+
 ## Prerequisites
 | Tool | Version | Notes |
 |---|---|---|
