@@ -1,2 +1,7 @@
 tmp-context/
 .DS_Store
+/.tfstate/
+.terraform/
+*.tfplan
+*.tfvars
+crash.log
