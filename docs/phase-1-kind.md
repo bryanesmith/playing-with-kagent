@@ -1,7 +1,23 @@
 # Phase 1: kagent on kind
 
-**Outcome:** kagent 1.0 runs on a local kind cluster, and you can chat
+## Outcome
+kagent 1.0 runs on a local kind cluster, and you can chat
 with an agent from the `kagent` CLI. Free, and a rehearsal before EKS.
+
+## Resources created
+| Created by | Resource | Description | References |
+|---|---|---|---|
+| `kind create cluster` | kind cluster `kagent` | One Docker container running a Kubernetes 1.37 node | — |
+| `kagent install` | kagent and Agent Substrate (Helm) | Controller, Substrate API server, egress proxy, S3-compatible snapshot store | Cluster |
+| `kagent install` | Secret `kagent-anthropic` | The Anthropic API key; only the egress proxy uses it | — |
+| `kagent install` | ModelConfig `default-model-config` | Provider and model | Secret |
+| `kagent install` | WorkerPool | Pool of Substrate workers that run agents | — |
+| `kagent install` | Harness `kagent-default` | Agent runtime: image, WorkerPool, snapshot location | WorkerPool |
+| `sample-assistant.yaml` | AgentTemplate `sample-assistant` | Model and system prompt | ModelConfig |
+| `sample-assistant.yaml` | Agent `sample-assistant` | The agent you chat with | AgentTemplate, Harness |
+
+Sessions and Actors are created at runtime in Agent Substrate, not as
+Kubernetes resources. Everything goes away with `kind delete cluster`.
 
 ## Important concepts
 A runnable kagent 1.0 agent is three resources (`api.kagent.dev/v1alpha3`):

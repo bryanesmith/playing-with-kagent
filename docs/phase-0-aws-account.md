@@ -1,6 +1,7 @@
 # Phase 0: AWS account and access
 
-**Outcome:** a dedicated AWS member account for the lab, root credentials
+## Outcome
+A dedicated AWS member account for the lab, root credentials
 locked down, and short-lived CLI access through IAM Identity Center (SSO).
 No long-lived access keys.
 
