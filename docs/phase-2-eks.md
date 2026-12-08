@@ -200,3 +200,15 @@ aws ec2 describe-addresses --region us-east-2 --query 'Addresses[].PublicIp'   #
 aws ec2 describe-vpcs --region us-east-2 --filters Name=tag:project,Values=kagent-lab \
   --query 'Vpcs[].VpcId'                                         # []
 ```
+
+## Key findings
+- **EKS creates resources outside OpenTofu state.** Access entries, the
+  cluster security group, the node group's Auto Scaling group and ENIs
+  aren't in state. They're removed with their parent, so a clean
+  `tofu destroy` still leaves nothing behind.
+- **`depends_on` is for runtime needs, not values.** A reference to a role
+  guarantees the role exists, not that its policies are attached. The
+  explicit dependencies also order the teardown: nodes go before their
+  policies, and the cluster releases its ENIs before the subnets go.
+- **Teardown is faster than creation**: about 11 minutes to create,
+  about 5 to destroy.
