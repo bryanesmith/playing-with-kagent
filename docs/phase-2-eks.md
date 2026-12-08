@@ -157,7 +157,7 @@ Billing starts here; creation takes about 15 minutes.
 cd infra/cluster
 export TF_VAR_admin_cidr="$(curl -s -4 https://checkip.amazonaws.com)/32"
 tofu init
-tofu plan -out=cluster.tfplan          # 26 to add
+tofu plan -out=cluster.tfplan          # 26 to add (30 with Phase 3's storage.tf)
 tofu apply cluster.tfplan && rm cluster.tfplan
 aws ec2 describe-route-tables --filters Name=tag:project,Values=kagent-lab \
   --query 'RouteTables[].{name:Tags[?Key==`Name`]|[0].Value,routes:Routes[].[DestinationCidrBlock,GatewayId||NatGatewayId]}' --output yaml
