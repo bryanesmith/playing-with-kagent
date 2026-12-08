@@ -187,8 +187,16 @@ aws eks describe-cluster --name kagent-lab --region us-east-2 \
 `deletionProtection` must be `false`, or `tofu destroy` fails.
 
 ## 7. Tear down
+Takes about 5 minutes, in reverse dependency order: node group, then
+add-ons and cluster, then IAM and the VPC.
 ```bash
-tofu destroy
-aws ec2 describe-nat-gateways --filter Name=tag:project,Values=kagent-lab --query 'NatGateways[].State'   # ["deleted"]
-aws ec2 describe-addresses --query 'Addresses[].PublicIp'                                                 # []
+tofu destroy                                                     # 26 destroyed
+aws eks list-clusters --region us-east-2                         # []
+aws ec2 describe-instances --region us-east-2 --filters Name=tag:eks:cluster-name,Values=kagent-lab \
+  --query 'Reservations[].Instances[].State.Name'                # ["terminated"]
+aws ec2 describe-nat-gateways --region us-east-2 --filter Name=tag:project,Values=kagent-lab \
+  --query 'NatGateways[].State'                                  # ["deleted"]
+aws ec2 describe-addresses --region us-east-2 --query 'Addresses[].PublicIp'   # []
+aws ec2 describe-vpcs --region us-east-2 --filters Name=tag:project,Values=kagent-lab \
+  --query 'Vpcs[].VpcId'                                         # []
 ```
