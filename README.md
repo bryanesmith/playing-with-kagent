@@ -1,11 +1,8 @@
 # playing-with-kagent
 
-A learning project: run a [kagent](https://kagent.dev) AI agent on Amazon
-EKS and chat with it through the `kagent` CLI, built step by step.
+Learning projects with [kagent](https://kagent.dev). Each project lives in
+its own folder with its own requirements and guides.
 
-## Goals
-- Learn kagent 1.0 and its Agent Substrate runtime
-- Keep everything reproducible with OpenTofu
-
-## Getting started
-Follow the phase guides in [docs/](docs/README.md).
+| Project | Status | Description |
+|---|---|---|
+| [eks-kagent-demo](eks-kagent-demo/) | Done | Run a kagent agent on kind, then on Amazon EKS, with OpenTofu and a Makefile |

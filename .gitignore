@@ -1,6 +1,6 @@
 tmp-context/
 .DS_Store
-/.tfstate/
+.tfstate/
 .terraform/
 *.tfplan
 *.tfvars
