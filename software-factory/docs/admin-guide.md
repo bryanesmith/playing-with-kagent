@@ -1,0 +1,340 @@
+# Admin guide
+
+The factory turns GitHub issues into pull requests. Admins run it on
+Kubernetes: they onboard repos, watch runs and troubleshoot. Users only
+use GitHub (see the user guide).
+
+## Architecture
+
+```
+┌──────────────────────────── GitHub ────────────────────────────┐
+│         issues  ·  pull requests  ·  CI (GitHub Actions)       │
+└─────────────▲────────────────────────────────────▲─────────────┘
+              │ GitHub API: poll issues,           │ git: clone,
+              │ open PR, read CI, comment          │ push branch
+              │                                    │ (token injected by
+              │                                    │  the egress gateway)
+┌─────────────┼───────────── Kubernetes ───────────┼─────────────┐
+│  ┌──────────┴──────────┐              ┌──────────┴──────────┐  │
+│  │ factory-operator    │  A2A, via    │ coding agent:       │  │
+│  │  FactoryRepo ctrl   ├─────────────►│ Claude Code in a    │  │
+│  │  FactoryRun ctrl    │  kagent      │ Substrate sandbox   │  │
+│  └─────────────────────┘              └─────────────────────┘  │
+└────────────────────────────────────────────────────────────────┘
+```
+
+| Component | What it is | What it does |
+|---|---|---|
+| **factory-operator** | Go; built with kubebuilder and controller-runtime | All deterministic logic. **FactoryRepo controller:** checks repo setup, creates the repo's kagent resources, refreshes its GitHub token, polls labeled issues, creates runs, enforces concurrency. **FactoryRun controller:** moves each run through its phases: start the agent, open the PR, watch CI, retry with CI logs, turn on auto-merge where the repo allows it, comment on the issue |
+| **kagent resources** | YAML | Shared, installed by the Helm chart: AgentTemplate `factory-coder` (system prompt: implement the issue, commit, push `factory/<n>`) and ModelConfig `factory-model`. kagent's `claude-default` Harness. Per repo: see [Per-repo resources](#per-repo-resources) |
+| **kagent and Agent Substrate** | Installed with `kagent install` | Run one sandboxed Claude Code session per run attempt |
+| **GitHub App** | A registration in GitHub; no code | The factory's identity and permissions on GitHub |
+
+- **The agent only uses git.** All GitHub API work (PRs, comments, labels,
+  CI status) is done by the operator.
+- **Nothing merges without a human approval.** Where the repo allows
+  auto-merge, the factory turns it on for its PR, and GitHub merges after
+  approval and green checks.
+- **The agent never holds credentials.** kagent's egress gateway injects
+  the repo's token into requests to `https://github.com`, and blocks all
+  other outside hosts.
+- **The operator can't read kagent's Secrets.** It creates, updates and
+  deletes Secrets in the `kagent` namespace but can't read or list them,
+  and an admission policy limits its writes to resources named `factory-*`.
+
+The factory's resources live in the `kagent` namespace, because an Agent
+must be in the same namespace as its Harness. The operator runs in
+`factory-system`.
+
+## Installation
+**Prerequisites:** a kind cluster with kagent 1.0.1 (which includes Agent
+Substrate), plus `kubectl`, `helm` and `gh`.
+
+1. **Create the GitHub App:** Settings → Developer settings → GitHub Apps →
+   New GitHub App.
+   - Webhook: off (the factory polls).
+   - Where it can be installed: only on this account.
+   - Repository permissions:
+
+     | Permission | Access | Used for |
+     |---|---|---|
+     | Metadata | Read | Required by GitHub |
+     | Issues | Read and write | Read issues, comment, labels |
+     | Pull requests | Read and write | Open PRs, turn on auto-merge |
+     | Contents | Read and write | The agent's clone and push |
+     | Checks, Commit statuses, Actions | Read | CI results and logs |
+     | Administration | Read | Check the `main` ruleset during setup checks |
+
+     No other permissions. Without Workflows, the agent can't change CI.
+   - Note the App ID, then generate and download a private key.
+2. **Create the Secrets:**
+   ```bash
+   kubectl create namespace factory-system
+   kubectl -n factory-system create secret generic factory-github-app \
+     --from-file=private-key.pem=path/to/app-private-key.pem
+   kubectl -n kagent create secret generic factory-anthropic \
+     --from-literal=ANTHROPIC_API_KEY="$ANTHROPIC_API_KEY"
+   ```
+3. **Install the chart:**
+   ```bash
+   helm install factory ./charts/software-factory -n factory-system \
+     --set githubApp.id=<app-id>
+   ```
+4. **Check it:**
+   ```bash
+   kubectl -n factory-system get deploy factory-operator        # READY 1/1
+   kubectl -n kagent get agenttemplate factory-coder
+   kubectl -n kagent get modelconfig factory-model
+   ```
+
+## Custom resources
+Two CRDs. Factory-wide defaults are Helm values of the operator, not a
+third CRD.
+
+### FactoryRepo
+One per repo; created by the admin.
+
+```yaml
+apiVersion: factory.bryanesmith.github.io/v1alpha1
+kind: FactoryRepo
+metadata:
+  name: my-app
+  namespace: kagent
+spec:
+  repo: owner/my-app
+  baseBranch: main
+  label: factory               # opt-in label on issues
+  maxConcurrentRuns: 1
+status:
+  conditions:
+    - type: Ready
+      status: "True"
+  lastPollTime: "2026-12-10T15:00:00Z"
+  activeRuns: 1
+```
+
+### Per-repo resources
+For each FactoryRepo, the operator creates and owns these in the `kagent`
+namespace. They are deleted with the FactoryRepo.
+
+| Resource | Name | Purpose |
+|---|---|---|
+| Secret | `factory-my-app-token` | GitHub App installation token for this repo only; refreshed before its 1-hour expiry |
+| EgressPolicy | `factory-my-app` | Allows `https://github.com` and injects the token as the `Authorization` header |
+| Agent | `factory-my-app` | AgentTemplate `factory-coder` and the Claude Code Harness, with the EgressPolicy above |
+
+```yaml
+kind: EgressPolicy
+metadata:
+  name: factory-my-app
+  namespace: kagent
+spec:
+  destinations:
+    - origin: https://github.com
+      authentication:
+        header: Authorization
+        prefix: "Basic "
+        secretKeyRef:
+          name: factory-my-app-token
+          key: credential        # base64 of x-access-token:<token>
+```
+
+The agent sends a placeholder header, which the gateway replaces:
+`git -c http.https://github.com/.extraHeader='Authorization: placeholder' push`.
+A run can only push to its own repo, and never to `main` (ruleset).
+
+### FactoryRun
+One per issue; created by the operator.
+
+```yaml
+apiVersion: factory.bryanesmith.github.io/v1alpha1
+kind: FactoryRun
+metadata:
+  name: my-app-42              # repo + issue number: never duplicated
+  namespace: kagent
+spec:
+  repoRef: my-app
+  issue: 42
+status:
+  phase: AwaitingCI            # Pending → Coding → AwaitingCI → InReview → Done | NeedsHuman | Cancelled
+  attempt: 1                   # up to maxAttempts
+  sessionID: 8bd650a8-…        # kagent session, for troubleshooting
+  branch: factory/42
+  pullRequest: 57
+  conditions: []
+```
+
+## How a run works
+**The operator starts an attempt** by sending the agent one message in the
+run's kagent session:
+
+```
+Repo: https://github.com/owner/my-app (base branch: main)
+Branch: factory/42
+Issue #42: Add a --version flag
+<issue body, as it was when the factory picked it up>
+```
+
+The AgentTemplate's system prompt holds the fixed rules: clone, read the
+repo's `CLAUDE.md`, make the change, commit, push the branch, don't touch
+`.github/workflows/`, and end with a JSON result.
+
+**The agent ends its reply with one of:**
+
+```json
+{"status": "done", "title": "Add a --version flag", "summary": "- Adds …"}
+{"status": "blocked", "question": "Should --version print the commit hash?"}
+```
+
+| Result | The operator |
+|---|---|
+| `done` | Checks the branch has new commits, opens the PR (`Closes #42`), turns on auto-merge where allowed, waits for required checks |
+| `blocked` | Comments the question on the issue, adds `needs-human` and waits. When `needs-human` is removed, sends the updated issue body in the same session |
+
+**A failed attempt** gets a retry message in the same session, so the agent
+remembers what it tried:
+
+| Failure | Retry message |
+|---|---|
+| A required check fails | The check's name, plus the last ~200 lines of its log (GitHub Actions) or its published output (other CI) |
+| No JSON result, or invalid JSON | The expected format |
+| No new commits on the branch | "Push your commits to `factory/42`" |
+| No reply within `attemptTimeout` | "Your last attempt timed out; continue" |
+
+After `maxAttempts` failed attempts, the operator comments the last failure
+and adds `needs-human`; the PR stays open. The `retry` annotation starts a
+new attempt in the same session and resets the count. Removing and
+re-adding the `factory` label starts over with a new session.
+
+## Onboarding
+1. **Configure the repo** as in the user guide's best practices: auto-merge
+   (optional), a `main` ruleset with at least 1 approval, required CI checks
+   (optional).
+2. **Install the GitHub App on the repo:** Settings → Applications → the
+   factory App → Configure, then add the repo.
+3. **Create the labels:**
+   ```bash
+   gh label create factory --repo owner/my-app
+   gh label create needs-human --repo owner/my-app
+   ```
+4. **Apply a FactoryRepo:**
+   ```yaml
+   apiVersion: factory.bryanesmith.github.io/v1alpha1
+   kind: FactoryRepo
+   metadata:
+     name: my-app
+     namespace: kagent
+   spec:
+     repo: owner/my-app
+     baseBranch: main
+     label: factory
+     maxConcurrentRuns: 1
+   ```
+   ```bash
+   kubectl apply -f my-app.yaml
+   ```
+
+## Monitoring
+**Check a repo is onboarded:**
+```bash
+kubectl -n kagent get factoryrepos              # READY=True, LAST POLL recent
+kubectl -n kagent describe factoryrepo my-app   # conditions and events
+```
+
+| `Ready=False` reason | Fix |
+|---|---|
+| `AppNotInstalled` | Install the App on the repo |
+| `LabelMissing` | Create the labels |
+| `ApprovalNotRequired` | The repo allows auto-merge, but no `main` rule requires 1 approval |
+| `BaseBranchNotFound` | Fix `baseBranch` |
+| `TokenRefreshFailed` | Check the App installation and the App's private key Secret |
+
+To test end to end, label a small issue `factory` and wait for the factory's
+comment.
+
+**View runs:**
+```bash
+kubectl -n kagent get factoryruns                                          # all runs
+kubectl -n kagent get factoryruns -l factory.bryanesmith.github.io/repo=my-app  # one repo
+kubectl -n kagent get factoryruns | grep -vE 'Done|Cancelled'              # in progress
+```
+
+## Troubleshooting
+**An issue was labeled, but no run started:**
+
+| Check | How |
+|---|---|
+| The repo is `Ready` and `LAST POLL` is recent | `kubectl -n kagent get factoryrepos` |
+| The repo is at `maxConcurrentRuns` | `ACTIVE` column; the issue waits for a free slot |
+| Why the operator skipped the issue | `kubectl -n kagent describe factoryrepo my-app` (events), and the factory's comment on the issue |
+| The operator is healthy | `kubectl -n factory-system logs deploy/factory-operator` |
+
+**A run is stalled or failing:**
+
+| Look at | How |
+|---|---|
+| Phase, attempt, last error | `kubectl -n kagent describe factoryrun my-app-42` |
+| What the agent did | `kagent agent session get <sessionID>`, or the kagent dashboard |
+| Why CI failed | The pull request's Checks tab |
+| What the operator did | Operator logs, filtered by the run name |
+
+| Action | How |
+|---|---|
+| Retry | `kubectl -n kagent annotate factoryrun my-app-42 factory.bryanesmith.github.io/retry=now` |
+| Cancel | Remove the `factory` label from the issue |
+
+## Configuration
+| What | Where | How |
+|---|---|---|
+| A repo's branch, label, concurrency | FactoryRepo | Edit the YAML, `kubectl apply` |
+| Model, polling, attempts | Helm values (below) | `helm upgrade`; new attempts use them |
+| Agent system prompt | `charts/software-factory/files/system-prompt.md` | Edit, then `helm upgrade`; new runs use it |
+| Which repos the factory can reach | GitHub App installation | Add or remove repos in GitHub |
+| Offboard a repo | FactoryRepo | `kubectl -n kagent delete factoryrepo my-app` (cancels its runs), then remove the repo from the App |
+
+**Helm values:**
+
+| Value | Default | Meaning |
+|---|---|---|
+| `model` | `claude-opus-5-5` | Model in ModelConfig `factory-model`. `claude-haiku-5-5` is much cheaper for testing |
+| `pollInterval` | `60s` | How often each FactoryRepo polls for labeled issues |
+| `maxAttempts` | `3` | Attempts per run before `needs-human` |
+| `attemptTimeout` | `30m` | How long an attempt may take before it counts as failed |
+| `githubApp.id` | (required) | The GitHub App's ID |
+| `githubApp.privateKeySecret` | `factory-github-app` | Secret in `factory-system` with `private-key.pem` |
+| `anthropic.apiKeySecret` | `factory-anthropic` | Secret in `kagent` with `ANTHROPIC_API_KEY` |
+| `image.repository`, `image.tag` | `ghcr.io/bryanesmith/factory-operator`, the chart version | Operator image |
+
+## Security
+| Risk | Control |
+|---|---|
+| The agent leaks or misuses the GitHub token | It never has it: the egress gateway injects it into requests to `https://github.com` only. All other outside hosts are blocked |
+| A run touches another repo | Each repo has its own token, narrowed to that repo, valid 1 hour, refreshed by the operator |
+| The agent changes CI or merges its own work | The App has no Workflows permission; the `main` ruleset requires a human approval and blocks force pushes |
+| Prompt injection through the issue | Only collaborators can add the `factory` label. The agent sees only the title and body as they were at pickup, never comments. Its work still needs green checks and a human approval |
+| The operator reads kagent's Secrets | Its Role allows create, update and delete on Secrets in `kagent`, but not get or list. It can read only its own App key Secret in `factory-system` |
+| The operator overwrites kagent's resources | A ValidatingAdmissionPolicy allows its service account to write Secrets, Agents and EgressPolicies in `kagent` only when they're named `factory-*` |
+
+## Costs
+The factory doesn't track spending. Model usage is billed to the Anthropic
+key in `factory-anthropic`. Use a key in its own Anthropic Console workspace,
+with a spend limit and alerts.
+
+## Uninstall
+1. **Delete the FactoryRepos.** This cancels their runs and deletes the
+   per-repo resources:
+   ```bash
+   kubectl -n kagent delete factoryrepos --all
+   ```
+2. **Uninstall the chart:**
+   ```bash
+   helm uninstall factory -n factory-system
+   ```
+3. **Delete the CRDs,** which Helm leaves in place:
+   ```bash
+   kubectl delete crd factoryrepos.factory.bryanesmith.github.io \
+     factoryruns.factory.bryanesmith.github.io
+   ```
+4. **Delete the Secrets** you created, and the GitHub App.
+
+Branches, pull requests and comments in GitHub stay.
