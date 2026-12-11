@@ -1,10 +1,6 @@
 apiVersion: factory.bryanesmith.github.io/v1alpha1
 kind: FactoryRepo
 metadata:
-  labels:
-    app.kubernetes.io/name: software-factory
-    app.kubernetes.io/managed-by: kustomize
-  name: factoryrepo-sample
+  name: my-app
 spec:
-  # TODO(user): Add fields here
-  foo: Foo
+  repo: owner/my-app

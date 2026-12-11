@@ -8,16 +8,40 @@ metadata:
 spec:
   group: factory.bryanesmith.github.io
   names:
+    categories:
+    - factory
     kind: FactoryRun
     listKind: FactoryRunList
     plural: factoryruns
+    shortNames:
+    - frun
     singular: factoryrun
   scope: Namespaced
   versions:
-  - name: v1alpha1
+  - additionalPrinterColumns:
+    - jsonPath: .spec.repoRef
+      name: Repo
+      type: string
+    - jsonPath: .spec.issue
+      name: Issue
+      type: integer
+    - jsonPath: .status.phase
+      name: Phase
+      type: string
+    - jsonPath: .status.attempt
+      name: Attempt
+      type: integer
+    - jsonPath: .status.pullRequest
+      name: PR
+      type: integer
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
     schema:
       openAPIV3Schema:
-        description: FactoryRun is the Schema for the factoryruns API
+        description: FactoryRun is the factory's work on one issue. Created by the
+          operator.
         properties:
           apiVersion:
             description: |-
@@ -37,27 +61,39 @@ spec:
           metadata:
             type: object
           spec:
-            description: spec defines the desired state of FactoryRun
+            description: FactoryRunSpec identifies the issue a run works on. It can't
+              be changed.
             properties:
-              foo:
-                description: foo is an example field of FactoryRun. Edit factoryrun_types.go
-                  to remove/update
+              issue:
+                description: issue is the GitHub issue number.
+                format: int32
+                minimum: 1
+                type: integer
+              repoRef:
+                description: repoRef is the name of the FactoryRepo in the same namespace.
+                maxLength: 253
+                minLength: 1
                 type: string
+            required:
+            - issue
+            - repoRef
             type: object
+            x-kubernetes-validations:
+            - message: spec is immutable
+              rule: self == oldSelf
           status:
-            description: status defines the observed state of FactoryRun
+            description: FactoryRunStatus is the observed state of a FactoryRun.
             properties:
+              attempt:
+                description: attempt is the current attempt, from 1 up to maxAttempts.
+                format: int32
+                minimum: 0
+                type: integer
+              branch:
+                description: branch is the branch the agent pushes to, e.g. factory/42.
+                type: string
               conditions:
-                description: |-
-                  conditions represent the current state of the FactoryRun resource.
-                  Each condition has a unique type and reflects the status of a specific aspect of the resource.
-
-                  Standard condition types include:
-                  - "Available": the resource is fully functional
-                  - "Progressing": the resource is being created or updated
-                  - "Degraded": the resource failed to reach or maintain its desired state
-
-                  The status of each condition is one of True, False, or Unknown.
+                description: conditions give details, e.g. why a run needs a human.
                 items:
                   description: Condition contains details for one aspect of the current
                     state of this API Resource.
@@ -116,6 +152,24 @@ spec:
                 x-kubernetes-list-map-keys:
                 - type
                 x-kubernetes-list-type: map
+              phase:
+                description: phase is where the run is in its lifecycle.
+                enum:
+                - Pending
+                - Coding
+                - AwaitingCI
+                - InReview
+                - Done
+                - NeedsHuman
+                - Cancelled
+                type: string
+              pullRequest:
+                description: pullRequest is the pull request number, once opened.
+                format: int32
+                type: integer
+              sessionID:
+                description: sessionID is the kagent session, for troubleshooting.
+                type: string
             type: object
         required:
         - spec

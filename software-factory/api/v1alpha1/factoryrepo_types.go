@@ -5,67 +5,80 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 )
 
-// EDIT THIS FILE!  THIS IS SCAFFOLDING FOR YOU TO OWN!
-// NOTE: json tags are required.  Any new fields you add must have json tags for the fields to be serialized.
-
-// FactoryRepoSpec defines the desired state of FactoryRepo
+// FactoryRepoSpec defines a GitHub repo the factory works on.
 type FactoryRepoSpec struct {
-	// INSERT ADDITIONAL SPEC FIELDS - desired state of cluster
-	// Important: Run "make" to regenerate code after modifying this file
-	// The following markers will use OpenAPI v3 schema to validate the value
-	// More info: https://book.kubebuilder.io/reference/markers/crd-validation.html
+	// repo is the GitHub repo, as owner/name. It can't be changed.
+	// +required
+	// +kubebuilder:validation:Pattern=`^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$`
+	// +kubebuilder:validation:MaxLength=140
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="repo is immutable"
+	Repo string `json:"repo"`
 
-	// foo is an example field of FactoryRepo. Edit factoryrepo_types.go to remove/update
+	// baseBranch is the branch pull requests target.
 	// +optional
-	Foo *string `json:"foo,omitempty"`
+	// +kubebuilder:default=main
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=255
+	BaseBranch string `json:"baseBranch,omitempty"`
+
+	// label is the issue label that opts an issue in.
+	// +optional
+	// +kubebuilder:default=factory
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=50
+	Label string `json:"label,omitempty"`
+
+	// maxConcurrentRuns is the most runs in progress at once for this repo.
+	// +optional
+	// +kubebuilder:default=1
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=10
+	MaxConcurrentRuns int32 `json:"maxConcurrentRuns,omitempty"`
 }
 
-// FactoryRepoStatus defines the observed state of FactoryRepo.
+// FactoryRepoStatus is the observed state of a FactoryRepo.
 type FactoryRepoStatus struct {
-	// INSERT ADDITIONAL STATUS FIELD - define observed state of cluster
-	// Important: Run "make" to regenerate code after modifying this file
-
-	// For Kubernetes API conventions, see:
-	// https://github.com/kubernetes/community/blob/master/contributors/devel/sig-architecture/api-conventions.md#typical-status-properties
-
-	// conditions represent the current state of the FactoryRepo resource.
-	// Each condition has a unique type and reflects the status of a specific aspect of the resource.
-	//
-	// Standard condition types include:
-	// - "Available": the resource is fully functional
-	// - "Progressing": the resource is being created or updated
-	// - "Degraded": the resource failed to reach or maintain its desired state
-	//
-	// The status of each condition is one of True, False, or Unknown.
+	// conditions: Ready is True when the repo is set up and polling works.
 	// +listType=map
 	// +listMapKey=type
 	// +optional
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
+
+	// lastPollTime is when GitHub was last polled for labeled issues.
+	// +optional
+	LastPollTime *metav1.Time `json:"lastPollTime,omitempty"`
+
+	// activeRuns is the number of runs in progress.
+	// +optional
+	ActiveRuns int32 `json:"activeRuns,omitempty"`
 }
 
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
+// +kubebuilder:resource:path=factoryrepos,shortName=frepo,categories=factory
+// +kubebuilder:printcolumn:name="Repo",type=string,JSONPath=`.spec.repo`
+// +kubebuilder:printcolumn:name="Ready",type=string,JSONPath=`.status.conditions[?(@.type=="Ready")].status`
+// +kubebuilder:printcolumn:name="Active",type=integer,JSONPath=`.status.activeRuns`
+// +kubebuilder:printcolumn:name="Last Poll",type=date,JSONPath=`.status.lastPollTime`
+// +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 
-// FactoryRepo is the Schema for the factoryrepoes API
+// FactoryRepo is a GitHub repo the factory works on. One per repo.
 type FactoryRepo struct {
 	metav1.TypeMeta `json:",inline"`
 
-	// metadata is a standard object metadata
 	// +optional
 	metav1.ObjectMeta `json:"metadata,omitzero"`
 
-	// spec defines the desired state of FactoryRepo
 	// +required
 	Spec FactoryRepoSpec `json:"spec"`
 
-	// status defines the observed state of FactoryRepo
 	// +optional
 	Status FactoryRepoStatus `json:"status,omitzero"`
 }
 
 // +kubebuilder:object:root=true
 
-// FactoryRepoList contains a list of FactoryRepo
+// FactoryRepoList contains a list of FactoryRepo.
 type FactoryRepoList struct {
 	metav1.TypeMeta `json:",inline"`
 	metav1.ListMeta `json:"metadata,omitzero"`

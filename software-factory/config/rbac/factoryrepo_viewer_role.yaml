@@ -16,7 +16,7 @@ rules:
 - apiGroups:
   - factory.bryanesmith.github.io
   resources:
-  - factoryrepoes
+  - factoryrepos
   verbs:
   - get
   - list
@@ -24,6 +24,6 @@ rules:
 - apiGroups:
   - factory.bryanesmith.github.io
   resources:
-  - factoryrepoes/status
+  - factoryrepos/status
   verbs:
   - get

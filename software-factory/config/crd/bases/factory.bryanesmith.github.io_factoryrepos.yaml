@@ -4,20 +4,40 @@ kind: CustomResourceDefinition
 metadata:
   annotations:
     controller-gen.kubebuilder.io/version: v0.22.0
-  name: factoryrepoes.factory.bryanesmith.github.io
+  name: factoryrepos.factory.bryanesmith.github.io
 spec:
   group: factory.bryanesmith.github.io
   names:
+    categories:
+    - factory
     kind: FactoryRepo
     listKind: FactoryRepoList
-    plural: factoryrepoes
+    plural: factoryrepos
+    shortNames:
+    - frepo
     singular: factoryrepo
   scope: Namespaced
   versions:
-  - name: v1alpha1
+  - additionalPrinterColumns:
+    - jsonPath: .spec.repo
+      name: Repo
+      type: string
+    - jsonPath: .status.conditions[?(@.type=="Ready")].status
+      name: Ready
+      type: string
+    - jsonPath: .status.activeRuns
+      name: Active
+      type: integer
+    - jsonPath: .status.lastPollTime
+      name: Last Poll
+      type: date
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
     schema:
       openAPIV3Schema:
-        description: FactoryRepo is the Schema for the factoryrepoes API
+        description: FactoryRepo is a GitHub repo the factory works on. One per repo.
         properties:
           apiVersion:
             description: |-
@@ -37,27 +57,49 @@ spec:
           metadata:
             type: object
           spec:
-            description: spec defines the desired state of FactoryRepo
+            description: FactoryRepoSpec defines a GitHub repo the factory works on.
             properties:
-              foo:
-                description: foo is an example field of FactoryRepo. Edit factoryrepo_types.go
-                  to remove/update
+              baseBranch:
+                default: main
+                description: baseBranch is the branch pull requests target.
+                maxLength: 255
+                minLength: 1
                 type: string
+              label:
+                default: factory
+                description: label is the issue label that opts an issue in.
+                maxLength: 50
+                minLength: 1
+                type: string
+              maxConcurrentRuns:
+                default: 1
+                description: maxConcurrentRuns is the most runs in progress at once
+                  for this repo.
+                format: int32
+                maximum: 10
+                minimum: 1
+                type: integer
+              repo:
+                description: repo is the GitHub repo, as owner/name. It can't be changed.
+                maxLength: 140
+                pattern: ^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$
+                type: string
+                x-kubernetes-validations:
+                - message: repo is immutable
+                  rule: self == oldSelf
+            required:
+            - repo
             type: object
           status:
-            description: status defines the observed state of FactoryRepo
+            description: FactoryRepoStatus is the observed state of a FactoryRepo.
             properties:
+              activeRuns:
+                description: activeRuns is the number of runs in progress.
+                format: int32
+                type: integer
               conditions:
-                description: |-
-                  conditions represent the current state of the FactoryRepo resource.
-                  Each condition has a unique type and reflects the status of a specific aspect of the resource.
-
-                  Standard condition types include:
-                  - "Available": the resource is fully functional
-                  - "Progressing": the resource is being created or updated
-                  - "Degraded": the resource failed to reach or maintain its desired state
-
-                  The status of each condition is one of True, False, or Unknown.
+                description: 'conditions: Ready is True when the repo is set up and
+                  polling works.'
                 items:
                   description: Condition contains details for one aspect of the current
                     state of this API Resource.
@@ -116,6 +158,11 @@ spec:
                 x-kubernetes-list-map-keys:
                 - type
                 x-kubernetes-list-type: map
+              lastPollTime:
+                description: lastPollTime is when GitHub was last polled for labeled
+                  issues.
+                format: date-time
+                type: string
             type: object
         required:
         - spec

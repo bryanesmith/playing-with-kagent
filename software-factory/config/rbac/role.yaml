@@ -7,7 +7,7 @@ rules:
 - apiGroups:
   - factory.bryanesmith.github.io
   resources:
-  - factoryrepoes
+  - factoryrepos
   - factoryruns
   verbs:
   - create
@@ -20,14 +20,14 @@ rules:
 - apiGroups:
   - factory.bryanesmith.github.io
   resources:
-  - factoryrepoes/finalizers
+  - factoryrepos/finalizers
   - factoryruns/finalizers
   verbs:
   - update
 - apiGroups:
   - factory.bryanesmith.github.io
   resources:
-  - factoryrepoes/status
+  - factoryrepos/status
   - factoryruns/status
   verbs:
   - get

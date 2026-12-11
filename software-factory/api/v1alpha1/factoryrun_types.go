@@ -5,38 +5,66 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 )
 
-// EDIT THIS FILE!  THIS IS SCAFFOLDING FOR YOU TO OWN!
-// NOTE: json tags are required.  Any new fields you add must have json tags for the fields to be serialized.
-
-// FactoryRunSpec defines the desired state of FactoryRun
+// FactoryRunSpec identifies the issue a run works on. It can't be changed.
+// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="spec is immutable"
 type FactoryRunSpec struct {
-	// INSERT ADDITIONAL SPEC FIELDS - desired state of cluster
-	// Important: Run "make" to regenerate code after modifying this file
-	// The following markers will use OpenAPI v3 schema to validate the value
-	// More info: https://book.kubebuilder.io/reference/markers/crd-validation.html
+	// repoRef is the name of the FactoryRepo in the same namespace.
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	RepoRef string `json:"repoRef"`
 
-	// foo is an example field of FactoryRun. Edit factoryrun_types.go to remove/update
-	// +optional
-	Foo *string `json:"foo,omitempty"`
+	// issue is the GitHub issue number.
+	// +required
+	// +kubebuilder:validation:Minimum=1
+	Issue int32 `json:"issue"`
 }
 
-// FactoryRunStatus defines the observed state of FactoryRun.
+// Phase is where a run is in its lifecycle.
+// +kubebuilder:validation:Enum=Pending;Coding;AwaitingCI;InReview;Done;NeedsHuman;Cancelled
+type Phase string
+
+const (
+	// PhasePending: waiting for a free slot (maxConcurrentRuns).
+	PhasePending Phase = "Pending"
+	// PhaseCoding: the agent is working on an attempt.
+	PhaseCoding Phase = "Coding"
+	// PhaseAwaitingCI: the pull request is open and required checks are running.
+	PhaseAwaitingCI Phase = "AwaitingCI"
+	// PhaseInReview: checks passed; waiting for a human to approve and merge.
+	PhaseInReview Phase = "InReview"
+	// PhaseDone: the pull request merged.
+	PhaseDone Phase = "Done"
+	// PhaseNeedsHuman: the agent asked a question, or the run gave up.
+	PhaseNeedsHuman Phase = "NeedsHuman"
+	// PhaseCancelled: the label was removed or the pull request was closed.
+	PhaseCancelled Phase = "Cancelled"
+)
+
+// FactoryRunStatus is the observed state of a FactoryRun.
 type FactoryRunStatus struct {
-	// INSERT ADDITIONAL STATUS FIELD - define observed state of cluster
-	// Important: Run "make" to regenerate code after modifying this file
+	// phase is where the run is in its lifecycle.
+	// +optional
+	Phase Phase `json:"phase,omitempty"`
 
-	// For Kubernetes API conventions, see:
-	// https://github.com/kubernetes/community/blob/master/contributors/devel/sig-architecture/api-conventions.md#typical-status-properties
+	// attempt is the current attempt, from 1 up to maxAttempts.
+	// +optional
+	// +kubebuilder:validation:Minimum=0
+	Attempt int32 `json:"attempt,omitempty"`
 
-	// conditions represent the current state of the FactoryRun resource.
-	// Each condition has a unique type and reflects the status of a specific aspect of the resource.
-	//
-	// Standard condition types include:
-	// - "Available": the resource is fully functional
-	// - "Progressing": the resource is being created or updated
-	// - "Degraded": the resource failed to reach or maintain its desired state
-	//
-	// The status of each condition is one of True, False, or Unknown.
+	// sessionID is the kagent session, for troubleshooting.
+	// +optional
+	SessionID string `json:"sessionID,omitempty"`
+
+	// branch is the branch the agent pushes to, e.g. factory/42.
+	// +optional
+	Branch string `json:"branch,omitempty"`
+
+	// pullRequest is the pull request number, once opened.
+	// +optional
+	PullRequest int32 `json:"pullRequest,omitempty"`
+
+	// conditions give details, e.g. why a run needs a human.
 	// +listType=map
 	// +listMapKey=type
 	// +optional
@@ -45,27 +73,31 @@ type FactoryRunStatus struct {
 
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
+// +kubebuilder:resource:path=factoryruns,shortName=frun,categories=factory
+// +kubebuilder:printcolumn:name="Repo",type=string,JSONPath=`.spec.repoRef`
+// +kubebuilder:printcolumn:name="Issue",type=integer,JSONPath=`.spec.issue`
+// +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=`.status.phase`
+// +kubebuilder:printcolumn:name="Attempt",type=integer,JSONPath=`.status.attempt`
+// +kubebuilder:printcolumn:name="PR",type=integer,JSONPath=`.status.pullRequest`
+// +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 
-// FactoryRun is the Schema for the factoryruns API
+// FactoryRun is the factory's work on one issue. Created by the operator.
 type FactoryRun struct {
 	metav1.TypeMeta `json:",inline"`
 
-	// metadata is a standard object metadata
 	// +optional
 	metav1.ObjectMeta `json:"metadata,omitzero"`
 
-	// spec defines the desired state of FactoryRun
 	// +required
 	Spec FactoryRunSpec `json:"spec"`
 
-	// status defines the observed state of FactoryRun
 	// +optional
 	Status FactoryRunStatus `json:"status,omitzero"`
 }
 
 // +kubebuilder:object:root=true
 
-// FactoryRunList contains a list of FactoryRun
+// FactoryRunList contains a list of FactoryRun.
 type FactoryRunList struct {
 	metav1.TypeMeta `json:",inline"`
 	metav1.ListMeta `json:"metadata,omitzero"`
