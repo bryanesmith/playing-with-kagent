@@ -157,17 +157,9 @@ func main() {
 		// FactoryRepos, FactoryRuns and the kagent resources the operator
 		// manages all live in one namespace; the operator's Role covers only it.
 		Cache: cache.Options{DefaultNamespaces: map[string]cache.Config{factoryNamespace: {}}},
-		// LeaderElectionReleaseOnCancel defines if the leader should step down voluntarily
-		// when the Manager ends. This requires the binary to immediately end when the
-		// Manager is stopped, otherwise, this setting is unsafe. Setting this significantly
-		// speeds up voluntary leader transitions as the new leader don't have to wait
-		// LeaseDuration time first.
-		//
-		// In the default scaffold provided, the program ends immediately after
-		// the manager stops, so would be fine to enable this option. However,
-		// if you are doing or is intended to do any operation such as perform cleanups
-		// after the manager stops then its usage might be unsafe.
-		// LeaderElectionReleaseOnCancel: true,
+		// Hand the Lease over on shutdown so a new pod takes over at once.
+		// Safe because the process exits as soon as the manager stops.
+		LeaderElectionReleaseOnCancel: true,
 	})
 	if err != nil {
 		setupLog.Error(err, "Failed to start manager")

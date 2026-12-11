@@ -115,6 +115,16 @@ kind-up: ## Create the kind cluster if missing, then install kagent. Needs ANTHR
 cluster: ## Fail unless the kind cluster's kubeconfig exists.
 	@test -f "$(KUBECONFIG)" || { echo "No cluster: $(KUBECONFIG) is missing. Run make kind-up first."; exit 1; }
 
+.PHONY: deploy
+deploy: chart cluster image ## Build the image, then install or upgrade the chart in the kind cluster.
+	helm upgrade --install factory $(CHART) -n factory-system --create-namespace --set image.tag=dev
+	$(KUBECTL) -n factory-system rollout restart deploy/factory-operator
+	$(KUBECTL) -n factory-system rollout status deploy/factory-operator --timeout=2m
+
+.PHONY: undeploy
+undeploy: cluster ## Uninstall the chart (keeps the CRDs and their objects).
+	helm uninstall factory -n factory-system --ignore-not-found
+
 .PHONY: kind-down
 kind-down: ## Delete the kind cluster.
 	$(KIND) delete cluster --name $(KIND_CLUSTER) --kubeconfig "$(KUBECONFIG)"

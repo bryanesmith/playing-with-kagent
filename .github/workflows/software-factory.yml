@@ -1,0 +1,53 @@
+name: software-factory
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - software-factory/**
+      - .github/workflows/software-factory.yml
+  pull_request:
+    paths:
+      - software-factory/**
+      - .github/workflows/software-factory.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    working-directory: software-factory
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: software-factory/go.mod
+          cache-dependency-path: software-factory/go.sum
+
+      - uses: azure/setup-helm@v5
+        with:
+          version: v3.16.4
+
+      - name: Lint
+        run: make lint
+
+      - name: Test (unit and envtest)
+        run: make test
+
+      - name: Generated files are up to date
+        run: |
+          make chart
+          git status --porcelain
+          test -z "$(git status --porcelain)" || { echo "Run 'make chart' and commit the changes."; exit 1; }
+
+      - name: Image builds
+        run: docker build -t factory-operator:ci .
