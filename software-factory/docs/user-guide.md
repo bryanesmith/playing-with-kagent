@@ -22,8 +22,9 @@ in GitHub.
    Nothing merges without a human approval.
 7. **The issue closes** when the pull request merges.
 
-To stop the factory working on an issue, remove the `factory` label. To
-start over from scratch, remove and re-add it.
+To stop the factory working on an issue, remove the `factory` label or
+close its pull request without merging. To start over from scratch, remove
+and re-add the label.
 
 ## Labels
 | Label | Set by | Means |

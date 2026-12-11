@@ -13,3 +13,15 @@ and a Kubernetes operator.
 | `make test` | Generates code and manifests, then runs unit and envtest tests |
 | `make lint` | Runs golangci-lint |
 | `make build` | Builds the operator binary |
+| `make chart` | Copies the generated CRDs and Role into the Helm chart, then lints it |
+
+**Local cluster** (kind, with its own kubeconfig in `~/.kube/software-factory.yaml`):
+
+| Command | Does |
+|---|---|
+| `ANTHROPIC_API_KEY=… make kind-up` | Creates the cluster if missing, then installs kagent |
+| `make deploy` | Builds the image, loads it into kind, installs or upgrades the chart |
+| `make install` | Applies the CRDs (`helm upgrade` doesn't update them) |
+| `make run` | Runs the operator from your machine instead of in the cluster |
+| `make undeploy` | Uninstalls the chart; keeps the CRDs and their objects |
+| `make kind-down` | Deletes the cluster |

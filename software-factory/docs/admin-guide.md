@@ -87,6 +87,13 @@ Substrate), plus `kubectl`, `helm` and `gh`.
    kubectl -n kagent get modelconfig factory-model
    ```
 
+**Upgrade:** Helm installs the CRDs but never upgrades them. Apply them
+first, then upgrade the chart:
+```bash
+kubectl apply -f ./charts/software-factory/crds
+helm upgrade factory ./charts/software-factory -n factory-system --reuse-values
+```
+
 ## Custom resources
 Two CRDs. Factory-wide defaults are Helm values of the operator, not a
 third CRD.
@@ -156,13 +163,26 @@ spec:
   repoRef: my-app
   issue: 42
 status:
-  phase: AwaitingCI            # Pending → Coding → AwaitingCI → InReview → Done | NeedsHuman | Cancelled
+  phase: AwaitingCI
   attempt: 1                   # up to maxAttempts
   sessionID: 8bd650a8-…        # kagent session, for troubleshooting
   branch: factory/42
   pullRequest: 57
   conditions: []
 ```
+
+| Phase | Means |
+|---|---|
+| `Pending` | Waiting for a free slot (`maxConcurrentRuns`) |
+| `Coding` | The agent is working on an attempt |
+| `AwaitingCI` | The PR is open; waiting for required checks |
+| `InReview` | Checks passed; waiting for a human approval and merge |
+| `Done` | The PR merged |
+| `NeedsHuman` | The condition says why: `Blocked` (the agent asked a question) or `GaveUp` (`maxAttempts` failed attempts) |
+| `Cancelled` | The `factory` label was removed, or the PR was closed without merging |
+
+`spec` can't be changed after creation; `spec.repo` of a FactoryRepo can't
+either.
 
 ## How a run works
 **The operator starts an attempt** by sending the agent one message in the
@@ -303,7 +323,8 @@ kubectl -n kagent get factoryruns | grep -vE 'Done|Cancelled'              # in 
 | `githubApp.id` | (required) | The GitHub App's ID |
 | `githubApp.privateKeySecret` | `factory-github-app` | Secret in `factory-system` with `private-key.pem` |
 | `anthropic.apiKeySecret` | `factory-anthropic` | Secret in `kagent` with `ANTHROPIC_API_KEY` |
-| `image.repository`, `image.tag` | `ghcr.io/bryanesmith/factory-operator`, the chart version | Operator image |
+| `image.repository`, `image.tag` | `ghcr.io/bryanesmith/factory-operator`, the chart's `appVersion` | Operator image |
+| `resources` | requests 10m CPU, 64Mi; limit 128Mi | Operator container resources |
 
 ## Security
 | Risk | Control |
