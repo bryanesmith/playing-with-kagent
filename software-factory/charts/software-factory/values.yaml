@@ -1,0 +1,12 @@
+image:
+  repository: ghcr.io/bryanesmith/factory-operator
+  # Defaults to the chart's appVersion.
+  tag: ""
+  pullPolicy: IfNotPresent
+
+resources:
+  requests:
+    cpu: 10m
+    memory: 64Mi
+  limits:
+    memory: 128Mi

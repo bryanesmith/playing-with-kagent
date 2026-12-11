@@ -17,9 +17,9 @@ type FactoryRunReconciler struct {
 	Scheme *runtime.Scheme
 }
 
-// +kubebuilder:rbac:groups=factory.bryanesmith.github.io,resources=factoryruns,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=factory.bryanesmith.github.io,resources=factoryruns/status,verbs=get;update;patch
-// +kubebuilder:rbac:groups=factory.bryanesmith.github.io,resources=factoryruns/finalizers,verbs=update
+// +kubebuilder:rbac:groups=factory.bryanesmith.github.io,resources=factoryruns,verbs=get;list;watch;create;update;patch;delete,namespace=kagent
+// +kubebuilder:rbac:groups=factory.bryanesmith.github.io,resources=factoryruns/status,verbs=get;update;patch,namespace=kagent
+// +kubebuilder:rbac:groups=factory.bryanesmith.github.io,resources=factoryruns/finalizers,verbs=update,namespace=kagent
 
 // Reconcile is part of the main kubernetes reconciliation loop which aims to
 // move the current state of the cluster closer to the desired state.

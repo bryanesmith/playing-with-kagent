@@ -1,8 +1,9 @@
 ---
 apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRole
+kind: Role
 metadata:
-  name: manager-role
+  name: factory-operator
+  namespace: kagent
 rules:
 - apiGroups:
   - factory.bryanesmith.github.io

@@ -13,6 +13,7 @@ import (
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	"sigs.k8s.io/controller-runtime/pkg/metrics/filters"
@@ -23,6 +24,10 @@ import (
 	"github.com/bryanesmith/playing-with-kagent/software-factory/internal/controller"
 	// +kubebuilder:scaffold:imports
 )
+
+// factoryNamespace holds FactoryRepos, FactoryRuns and the generated kagent
+// resources: an Agent must be in the same namespace as its Harness.
+const factoryNamespace = "kagent"
 
 var (
 	scheme   = runtime.NewScheme()
@@ -148,7 +153,10 @@ func main() {
 		WebhookServer:          webhookServer,
 		HealthProbeBindAddress: probeAddr,
 		LeaderElection:         enableLeaderElection,
-		LeaderElectionID:       "7a634944.bryanesmith.github.io",
+		LeaderElectionID:       "factory-operator.bryanesmith.github.io",
+		// FactoryRepos, FactoryRuns and the kagent resources the operator
+		// manages all live in one namespace; the operator's Role covers only it.
+		Cache: cache.Options{DefaultNamespaces: map[string]cache.Config{factoryNamespace: {}}},
 		// LeaderElectionReleaseOnCancel defines if the leader should step down voluntarily
 		// when the Manager ends. This requires the binary to immediately end when the
 		// Manager is stopped, otherwise, this setting is unsafe. Setting this significantly

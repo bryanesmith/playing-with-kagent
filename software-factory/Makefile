@@ -9,6 +9,8 @@ KAGENT_VERSION ?= 1.0.1
 KUBECONFIG := $(HOME)/.kube/software-factory.yaml
 export KUBECONFIG
 
+CHART := charts/software-factory
+
 # YEAR defines the year value used for substituting the YEAR placeholder in the boilerplate header.
 YEAR ?= $(shell date +%Y)
 
@@ -47,7 +49,7 @@ help: ## Display this help.
 
 .PHONY: manifests
 manifests: controller-gen ## Generate WebhookConfiguration, ClusterRole and CustomResourceDefinition objects.
-	"$(CONTROLLER_GEN)" rbac:roleName=manager-role crd webhook paths="./..." output:crd:artifacts:config=config/crd/bases
+	"$(CONTROLLER_GEN)" rbac:roleName=factory-operator crd webhook paths="./..." output:crd:artifacts:config=config/crd/bases
 
 .PHONY: generate
 generate: controller-gen ## Generate code containing DeepCopy, DeepCopyInto, and DeepCopyObject method implementations.
@@ -77,6 +79,13 @@ lint-fix: golangci-lint ## Run golangci-lint linter and perform fixes
 lint-config: golangci-lint ## Verify golangci-lint linter configuration
 	"$(GOLANGCI_LINT)" config verify
 
+.PHONY: chart
+chart: manifests ## Copy the generated CRDs and Role into the Helm chart, then lint it.
+	rm -f $(CHART)/crds/*.yaml
+	cp config/crd/bases/*.yaml $(CHART)/crds/
+	cp config/rbac/role.yaml $(CHART)/templates/role.yaml
+	helm lint $(CHART)
+
 ##@ Build
 
 .PHONY: build
@@ -84,7 +93,7 @@ build: manifests generate fmt vet ## Build manager binary.
 	go build -o bin/manager cmd/main.go
 
 .PHONY: run
-run: manifests generate fmt vet ## Run a controller from your host.
+run: manifests generate fmt vet cluster ## Run a controller from your host.
 	go run ./cmd/main.go
 
 .PHONY: image
@@ -102,17 +111,21 @@ kind-up: ## Create the kind cluster if missing, then install kagent. Needs ANTHR
 		$(KIND) create cluster --name $(KIND_CLUSTER) --image $(KIND_NODE_IMAGE) --kubeconfig "$(KUBECONFIG)"
 	kagent install --provider Anthropic
 
+.PHONY: cluster
+cluster: ## Fail unless the kind cluster's kubeconfig exists.
+	@test -f "$(KUBECONFIG)" || { echo "No cluster: $(KUBECONFIG) is missing. Run make kind-up first."; exit 1; }
+
 .PHONY: kind-down
 kind-down: ## Delete the kind cluster.
 	$(KIND) delete cluster --name $(KIND_CLUSTER) --kubeconfig "$(KUBECONFIG)"
 
 .PHONY: install
-install: manifests ## Install the CRDs into the kind cluster.
-	$(KUBECTL) apply -f config/crd/bases
+install: chart cluster ## Install or update the CRDs in the kind cluster (helm upgrade doesn't).
+	$(KUBECTL) apply -f $(CHART)/crds
 
 .PHONY: uninstall
-uninstall: manifests ## Delete the CRDs, and every FactoryRepo and FactoryRun, from the kind cluster.
-	$(KUBECTL) delete --ignore-not-found -f config/crd/bases
+uninstall: cluster ## Delete the CRDs, and every FactoryRepo and FactoryRun, from the kind cluster.
+	$(KUBECTL) delete --ignore-not-found -f $(CHART)/crds
 
 ##@ Dependencies
 

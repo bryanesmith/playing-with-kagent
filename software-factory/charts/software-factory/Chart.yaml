@@ -1,0 +1,6 @@
+apiVersion: v2
+name: software-factory
+description: Turns labeled GitHub issues into pull requests, using a kagent coding agent.
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
