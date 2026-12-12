@@ -84,7 +84,7 @@ chart: manifests ## Copy the generated CRDs and Role into the Helm chart, then l
 	rm -f $(CHART)/crds/*.yaml
 	cp config/crd/bases/*.yaml $(CHART)/crds/
 	cp config/rbac/role.yaml $(CHART)/templates/role.yaml
-	helm lint $(CHART)
+	helm lint $(CHART) --set githubApp.id=1
 
 ##@ Build
 
@@ -93,8 +93,8 @@ build: manifests generate fmt vet ## Build manager binary.
 	go build -o bin/manager cmd/main.go
 
 .PHONY: run
-run: manifests generate fmt vet cluster ## Run a controller from your host.
-	go run ./cmd/main.go
+run: manifests generate fmt vet cluster ## Run a controller from your host. Needs GITHUB_APP_ID and GITHUB_APP_KEY (a file path).
+	go run ./cmd/main.go --github-app-id=$(GITHUB_APP_ID) --github-app-key=$(GITHUB_APP_KEY)
 
 .PHONY: image
 image: ## Build the operator image and load it into the kind cluster.
@@ -116,8 +116,10 @@ cluster: ## Fail unless the kind cluster's kubeconfig exists.
 	@test -f "$(KUBECONFIG)" || { echo "No cluster: $(KUBECONFIG) is missing. Run make kind-up first."; exit 1; }
 
 .PHONY: deploy
-deploy: chart cluster image ## Build the image, then install or upgrade the chart in the kind cluster.
-	helm upgrade --install factory $(CHART) -n factory-system --create-namespace --set image.tag=dev
+deploy: chart cluster image ## Build the image, then install or upgrade the chart in the kind cluster. Needs GITHUB_APP_ID.
+	@[ -n "$(GITHUB_APP_ID)" ] || { echo "Set GITHUB_APP_ID"; exit 1; }
+	helm upgrade --install factory $(CHART) -n factory-system --create-namespace \
+		--set image.tag=dev --set githubApp.id=$(GITHUB_APP_ID)
 	$(KUBECTL) -n factory-system rollout restart deploy/factory-operator
 	$(KUBECTL) -n factory-system rollout status deploy/factory-operator --timeout=2m
 

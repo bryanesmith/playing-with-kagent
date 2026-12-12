@@ -10,3 +10,9 @@ resources:
     memory: 64Mi
   limits:
     memory: 128Mi
+
+githubApp:
+  # The GitHub App's ID (required).
+  id: ""
+  # Secret in the release namespace with the App's private key as private-key.pem.
+  privateKeySecret: factory-github-app

@@ -28,6 +28,8 @@ spec:
           args:
             - --leader-elect
             - --health-probe-bind-address=:8081
+            - --github-app-id={{ required "githubApp.id is required" .Values.githubApp.id }}
+            - --github-app-key=/etc/factory/github-app/private-key.pem
           ports:
             - name: health
               containerPort: 8081
@@ -48,6 +50,17 @@ spec:
             allowPrivilegeEscalation: false
             capabilities:
               drop: [ALL]
+          volumeMounts:
+            - name: github-app
+              mountPath: /etc/factory/github-app
+              readOnly: true
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
+      volumes:
+        - name: github-app
+          secret:
+            secretName: {{ .Values.githubApp.privateKeySecret }}
+            items:
+              - key: private-key.pem
+                path: private-key.pem
       terminationGracePeriodSeconds: 10

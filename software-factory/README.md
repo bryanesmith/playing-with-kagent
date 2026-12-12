@@ -20,8 +20,8 @@ and a Kubernetes operator.
 | Command | Does |
 |---|---|
 | `ANTHROPIC_API_KEY=… make kind-up` | Creates the cluster if missing, then installs kagent |
-| `make deploy` | Builds the image, loads it into kind, installs or upgrades the chart |
+| `GITHUB_APP_ID=… make deploy` | Builds the image, loads it into kind, installs or upgrades the chart. Needs the `factory-github-app` Secret (see the admin guide) |
 | `make install` | Applies the CRDs (`helm upgrade` doesn't update them) |
-| `make run` | Runs the operator from your machine instead of in the cluster |
+| `GITHUB_APP_ID=… GITHUB_APP_KEY=path/to/key.pem make run` | Runs the operator from your machine instead of in the cluster |
 | `make undeploy` | Uninstalls the chart; keeps the CRDs and their objects |
 | `make kind-down` | Deletes the cluster |
