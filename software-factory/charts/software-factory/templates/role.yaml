@@ -6,31 +6,34 @@ metadata:
   namespace: kagent
 rules:
 - apiGroups:
+  - events.k8s.io
+  resources:
+  - events
+  verbs:
+  - create
+  - patch
+- apiGroups:
   - factory.bryanesmith.github.io
   resources:
   - factoryrepos
-  - factoryruns
   verbs:
-  - create
-  - delete
   - get
   - list
-  - patch
-  - update
   - watch
 - apiGroups:
   - factory.bryanesmith.github.io
   resources:
   - factoryrepos/finalizers
-  - factoryruns/finalizers
+  - factoryrepos/status
+  - factoryruns/status
   verbs:
   - update
 - apiGroups:
   - factory.bryanesmith.github.io
   resources:
-  - factoryrepos/status
-  - factoryruns/status
+  - factoryruns
   verbs:
+  - create
   - get
-  - patch
-  - update
+  - list
+  - watch

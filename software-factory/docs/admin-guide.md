@@ -350,6 +350,16 @@ kubectl -n kagent get factoryruns -l factory.bryanesmith.github.io/repo=my-app  
 kubectl -n kagent get factoryruns | grep -vE 'Done|Cancelled'              # in progress
 ```
 
+**Events** (`kubectl -n kagent get events --field-selector involvedObject.kind=FactoryRepo`,
+or `describe`):
+
+| On | Reason | When |
+|---|---|---|
+| FactoryRepo | The `Ready` reason, e.g. `SetUp` or `LabelMissing` | `Ready` changes; `Warning` when it's `False` |
+| FactoryRepo | `RunCreated` | A labeled issue got a new run |
+| FactoryRun | `NotLabeled` | The run was cancelled: its issue was closed or lost the label |
+| FactoryRun | `Restarted` | The issue was labeled again; the run is `Pending` |
+
 ## Troubleshooting
 **An issue was labeled, but no run started:**
 
@@ -407,6 +417,7 @@ kubectl -n kagent get factoryruns | grep -vE 'Done|Cancelled'              # in 
 | The agent changes CI or merges its own work | The App has no Workflows permission; the `main` ruleset requires a human approval and blocks force pushes |
 | Prompt injection through the issue | Only collaborators can add the `factory` label. The agent sees only the title and body as they were at pickup, never comments. Its work still needs green checks and a human approval |
 | The operator reads kagent's Secrets | Its Role allows create, update and delete on Secrets in `kagent`, but not get or list. Its App key reaches it only as a file mounted into its pod; it can't read any Secret through the API |
+| The operator changes what the admin set up | Its Role can read FactoryRepos and write only their status. It can create FactoryRuns, but not delete them |
 | The operator overwrites kagent's resources | A ValidatingAdmissionPolicy allows its service account to write Secrets, Agents and EgressPolicies in `kagent` only when they're named `factory-*` |
 
 ## Costs

@@ -195,6 +195,7 @@ func main() {
 	if err := (&controller.FactoryRepoReconciler{
 		Client:       mgr.GetClient(),
 		Scheme:       mgr.GetScheme(),
+		Recorder:     mgr.GetEventRecorder("factory-operator"),
 		GitHub:       gitHub,
 		PollInterval: pollInterval,
 	}).SetupWithManager(mgr); err != nil {

@@ -11,6 +11,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
@@ -69,6 +70,21 @@ func (f *fakeGitHub) ListLabeledIssues(_ context.Context, _, _, etag string) ([]
 var _ = Describe("FactoryRepo Controller", func() {
 	const namespace = "default"
 	var name types.NamespacedName
+	var recorder *events.FakeRecorder // the last reconcile's events
+
+	newReconciler := func(gh *fakeGitHub) *FactoryRepoReconciler {
+		recorder = events.NewFakeRecorder(100)
+		return &FactoryRepoReconciler{Client: k8sClient, Scheme: k8sClient.Scheme(), Recorder: recorder,
+			GitHub: gh, PollInterval: time.Minute}
+	}
+	// recorded returns the events recorded since the last reconcile started.
+	recorded := func() []string {
+		var got []string
+		for len(recorder.Events) > 0 {
+			got = append(got, <-recorder.Events)
+		}
+		return got
+	}
 
 	BeforeEach(func() {
 		name = types.NamespacedName{Namespace: namespace, Name: fmt.Sprintf("repo-%d", time.Now().UnixNano())}
@@ -88,7 +104,7 @@ var _ = Describe("FactoryRepo Controller", func() {
 	})
 
 	reconcileWith := func(gh *fakeGitHub) (reconcile.Result, *metav1.Condition) {
-		r := &FactoryRepoReconciler{Client: k8sClient, Scheme: k8sClient.Scheme(), GitHub: gh, PollInterval: time.Minute}
+		r := newReconciler(gh)
 		result, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: name})
 		Expect(err).NotTo(HaveOccurred())
 		repo := &factoryv1alpha1.FactoryRepo{}
@@ -133,6 +149,15 @@ var _ = Describe("FactoryRepo Controller", func() {
 		Expect(ready.Status).To(Equal(metav1.ConditionTrue))
 	})
 
+	It("records an event only when Ready changes", func() {
+		reconcileWith(&fakeGitHub{notInstalled: true})
+		Expect(recorded()).To(ConsistOf(HavePrefix("Warning AppNotInstalled ")))
+		reconcileWith(&fakeGitHub{notInstalled: true})
+		Expect(recorded()).To(BeEmpty())
+		reconcileWith(&fakeGitHub{})
+		Expect(recorded()).To(ConsistOf("Normal SetUp The repo is set up"))
+	})
+
 	Describe("polling", func() {
 		getRepo := func() *factoryv1alpha1.FactoryRepo {
 			repo := &factoryv1alpha1.FactoryRepo{}
@@ -165,7 +190,7 @@ var _ = Describe("FactoryRepo Controller", func() {
 		It("sends the last ETag and reuses the last list when unchanged", func() {
 			issues := []githubapp.Issue{{Number: 7, Title: "Add a flag"}}
 			gh := &fakeGitHub{issues: issues, etag: `"v1"`}
-			r := &FactoryRepoReconciler{Client: k8sClient, Scheme: k8sClient.Scheme(), GitHub: gh}
+			r := newReconciler(gh)
 			spec := &getRepo().Spec
 
 			got, err := r.poll(ctx, name, spec)
@@ -233,6 +258,9 @@ var _ = Describe("FactoryRepo Controller", func() {
 
 		It("creates a Pending run for each labeled issue", func() {
 			reconcileWith(&fakeGitHub{issues: []githubapp.Issue{{Number: 7}, {Number: 9}}})
+			Expect(recorded()).To(ContainElements(
+				"Normal RunCreated Created run "+runName(7)+" for issue #7",
+				"Normal RunCreated Created run "+runName(9)+" for issue #9"))
 
 			runs := listRuns()
 			Expect(runs).To(HaveLen(2))
@@ -284,6 +312,7 @@ var _ = Describe("FactoryRepo Controller", func() {
 				Expect(c).NotTo(BeNil())
 				Expect(c.Reason).To(Equal(factoryv1alpha1.ReasonNotLabeled))
 			}
+			Expect(recorded()).To(ContainElement("Normal NotLabeled Cancelled: issue #1 is closed or no longer labeled"))
 			Expect(getRun(5).Status.Phase).To(Equal(factoryv1alpha1.PhaseInReview))
 			Expect(getRun(6).Status.Phase).To(Equal(factoryv1alpha1.PhaseDone))
 			Expect(getRun(7).Status.Phase).To(Equal(factoryv1alpha1.PhaseCoding))
@@ -299,6 +328,7 @@ var _ = Describe("FactoryRepo Controller", func() {
 		It("restarts a run cancelled as NotLabeled when its issue is labeled again", func() {
 			addRunWith(1, cancelled(factoryv1alpha1.ReasonNotLabeled))
 			reconcileWith(&fakeGitHub{issues: []githubapp.Issue{{Number: 1}}})
+			Expect(recorded()).To(ContainElement("Normal Restarted Restarted: issue #1 is labeled again"))
 			run := getRun(1)
 			Expect(run.Status.Phase).To(Equal(factoryv1alpha1.PhasePending))
 			Expect(run.Status.Attempt).To(BeZero())
@@ -327,7 +357,7 @@ var _ = Describe("FactoryRepo Controller", func() {
 	})
 
 	It("ignores a deleted FactoryRepo", func() {
-		r := &FactoryRepoReconciler{Client: k8sClient, Scheme: k8sClient.Scheme(), GitHub: &fakeGitHub{}}
+		r := newReconciler(&fakeGitHub{})
 		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Namespace: namespace, Name: "missing"}})
 		Expect(err).NotTo(HaveOccurred())
 	})

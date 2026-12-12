@@ -8,12 +8,14 @@ import (
 	"sync"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -37,6 +39,7 @@ const RepoLabel = "factory.bryanesmith.github.io/repo"
 type FactoryRepoReconciler struct {
 	client.Client
 	Scheme       *runtime.Scheme
+	Recorder     events.EventRecorder
 	GitHub       githubapp.Client
 	PollInterval time.Duration
 
@@ -52,11 +55,14 @@ type lastPoll struct {
 	issues []githubapp.Issue
 }
 
-// +kubebuilder:rbac:groups=factory.bryanesmith.github.io,resources=factoryrepos,verbs=get;list;watch;create;update;patch;delete,namespace=kagent
-// +kubebuilder:rbac:groups=factory.bryanesmith.github.io,resources=factoryrepos/status,verbs=get;update;patch,namespace=kagent
+// Only what the code uses. finalizers: setting blockOwnerDeletion on a run's
+// owner reference needs update on the owner's finalizers.
+// +kubebuilder:rbac:groups=factory.bryanesmith.github.io,resources=factoryrepos,verbs=get;list;watch,namespace=kagent
+// +kubebuilder:rbac:groups=factory.bryanesmith.github.io,resources=factoryrepos/status,verbs=update,namespace=kagent
 // +kubebuilder:rbac:groups=factory.bryanesmith.github.io,resources=factoryrepos/finalizers,verbs=update,namespace=kagent
 // +kubebuilder:rbac:groups=factory.bryanesmith.github.io,resources=factoryruns,verbs=get;list;watch;create,namespace=kagent
-// +kubebuilder:rbac:groups=factory.bryanesmith.github.io,resources=factoryruns/status,verbs=get;update;patch,namespace=kagent
+// +kubebuilder:rbac:groups=factory.bryanesmith.github.io,resources=factoryruns/status,verbs=update,namespace=kagent
+// +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch,namespace=kagent
 
 // Reconcile runs the setup checks, polls labeled issues, creates runs for new
 // ones, and updates the status.
@@ -101,6 +107,11 @@ func (r *FactoryRepoReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	}
 	if readyChanged {
 		log.Info("Ready changed", "status", ready.Status, "reason", ready.Reason, "message", ready.Message)
+		eventType := corev1.EventTypeNormal
+		if ready.Status != metav1.ConditionTrue {
+			eventType = corev1.EventTypeWarning
+		}
+		r.Recorder.Eventf(&repo, nil, eventType, ready.Reason, "CheckSetup", "%s", ready.Message)
 	}
 	return ctrl.Result{RequeueAfter: r.PollInterval}, nil
 }
@@ -214,11 +225,17 @@ func (r *FactoryRepoReconciler) syncRuns(ctx context.Context, repo *factoryv1alp
 		case run.Status.Phase == "":
 			err = r.setPending(ctx, run)
 		case polled && !labeled[run.Spec.Issue] && cancellable(run.Status.Phase):
-			err = r.cancel(ctx, run)
-			log.Info("Cancelled run", "run", run.Name, "issue", run.Spec.Issue)
+			if err = r.cancel(ctx, run); err == nil {
+				log.Info("Cancelled run", "run", run.Name, "issue", run.Spec.Issue)
+				r.Recorder.Eventf(run, repo, corev1.EventTypeNormal, factoryv1alpha1.ReasonNotLabeled, "Cancel",
+					"Cancelled: issue #%d is closed or no longer labeled", run.Spec.Issue)
+			}
 		case polled && labeled[run.Spec.Issue] && cancelledUnlabeled(run):
-			err = r.setPending(ctx, run)
-			log.Info("Restarted run", "run", run.Name, "issue", run.Spec.Issue)
+			if err = r.setPending(ctx, run); err == nil {
+				log.Info("Restarted run", "run", run.Name, "issue", run.Spec.Issue)
+				r.Recorder.Eventf(run, repo, corev1.EventTypeNormal, "Restarted", "Restart",
+					"Restarted: issue #%d is labeled again", run.Spec.Issue)
+			}
 		}
 		if err != nil {
 			return 0, err
@@ -253,6 +270,8 @@ func (r *FactoryRepoReconciler) syncRuns(ctx context.Context, repo *factoryv1alp
 			return 0, err
 		}
 		log.Info("Created run", "run", run.Name, "issue", number)
+		r.Recorder.Eventf(repo, run, corev1.EventTypeNormal, "RunCreated", "CreateRun",
+			"Created run %s for issue #%d", run.Name, number)
 	}
 	return active, nil
 }
