@@ -39,9 +39,41 @@ type fakeGitHub struct {
 
 	tokenTTL  time.Duration // how long minted git tokens last; 0 means 1 hour
 	gitTokens int           // git tokens minted
+
+	ahead        int // commits on the run's branch
+	openedPRs    []githubapp.NewPullRequest
+	autoMerged   []int                 // pull requests auto-merge was turned on for
+	autoMergeErr error                 // returned by EnableAutoMerge
+	pr           githubapp.PullRequest // returned by PullRequest
+	checks       githubapp.Checks      // returned by Checks
+}
+
+func (f *fakeGitHub) CommitsAhead(context.Context, string, string, string) (int, error) {
+	return f.ahead, f.err
+}
+
+func (f *fakeGitHub) OpenPullRequest(_ context.Context, _ string, pr githubapp.NewPullRequest) (int, error) {
+	f.openedPRs = append(f.openedPRs, pr)
+	return 12, f.err
+}
+
+func (f *fakeGitHub) EnableAutoMerge(_ context.Context, _ string, number int) error {
+	f.autoMerged = append(f.autoMerged, number)
+	return f.autoMergeErr
+}
+
+func (f *fakeGitHub) PullRequest(context.Context, string, int) (githubapp.PullRequest, error) {
+	return f.pr, f.err
+}
+
+func (f *fakeGitHub) Checks(context.Context, string, string, string) (githubapp.Checks, error) {
+	return f.checks, f.err
 }
 
 var _ githubapp.Client = (*fakeGitHub)(nil)
+
+// testTitle is the fake issue's title, which the fake agent reuses for its PR.
+const testTitle = "Add a flag"
 
 // kagentObject returns an empty kagent object of the kind, for Get and DeleteAllOf.
 func kagentObject(kind string) *unstructured.Unstructured {
@@ -84,7 +116,7 @@ func (f *fakeGitHub) GitToken(context.Context, string) (githubapp.Token, error) 
 }
 
 func (f *fakeGitHub) Issue(_ context.Context, _ string, number int) (githubapp.Issue, error) {
-	return githubapp.Issue{Number: number, Title: "Add a flag", Body: "Details"}, f.err
+	return githubapp.Issue{Number: number, Title: testTitle, Body: "Details"}, f.err
 }
 
 func (f *fakeGitHub) Bot(context.Context, string) (githubapp.Bot, error) {

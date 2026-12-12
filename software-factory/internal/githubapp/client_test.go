@@ -1,6 +1,7 @@
 package githubapp
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -23,6 +24,7 @@ const (
 	repoPath     = "/repos/owner/app"
 	issuesETag   = `"etag-1"`
 	labelFactory = "factory"
+	testBase     = "main"
 )
 
 // fakeGitHub serves the endpoints the client uses for owner/app.
@@ -33,6 +35,20 @@ type fakeGitHub struct {
 	jwtFails    bool
 	mu          sync.Mutex
 	tokenBodies []string // bodies of token requests
+
+	openPRs   string   // JSON list of open pull requests for the head branch
+	created   []string // bodies of pull request creations
+	graphql   []string // bodies of GraphQL requests
+	gqlErrors bool     // GraphQL answers with errors
+	checkRuns string   // JSON check runs on commit abc
+	statuses  string   // JSON commit statuses on commit abc
+}
+
+func (f *fakeGitHub) record(list *[]string, r *http.Request) {
+	body, _ := io.ReadAll(r.Body)
+	f.mu.Lock()
+	*list = append(*list, string(body))
+	f.mu.Unlock()
 }
 
 func (f *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -78,7 +94,8 @@ func (f *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		respond(w, `[
 			{"type": "pull_request", "parameters": {"required_approving_review_count": 1}},
 			{"type": "pull_request", "parameters": {"required_approving_review_count": 2}},
-			{"type": "non_fast_forward"}
+			{"type": "non_fast_forward"},
+			{"type": "required_status_checks", "parameters": {"required_status_checks": [{"context": "test"}, {"context": "lint"}]}}
 		]`)
 	case r.URL.Path == repoPath+"/rules/branches/dev":
 		respond(w, `[]`)
@@ -90,6 +107,30 @@ func (f *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		respond(w, `{"number": 7, "title": "Add a flag", "body": "Details"}`)
 	case r.URL.Path == repoPath+"/issues":
 		f.serveIssues(w, r)
+	case r.URL.Path == repoPath+"/compare/main...factory/7":
+		respond(w, `{"ahead_by": 2}`)
+	case r.URL.Path == repoPath+"/pulls" && r.Method == http.MethodGet:
+		if r.URL.Query().Get("head") != "owner:factory/7" {
+			f.t.Errorf("pulls query: got %q", r.URL.RawQuery)
+		}
+		respond(w, "%s", cmp.Or(f.openPRs, "[]"))
+	case r.URL.Path == repoPath+"/pulls" && r.Method == http.MethodPost:
+		f.record(&f.created, r)
+		w.WriteHeader(http.StatusCreated)
+		respond(w, `{"number": 12}`)
+	case r.URL.Path == repoPath+"/pulls/12":
+		respond(w, `{"number": 12, "state": "closed", "merged": true, "node_id": "PR_12", "head": {"sha": "abc"}}`)
+	case r.URL.Path == "/graphql":
+		f.record(&f.graphql, r)
+		if f.gqlErrors {
+			respond(w, `{"errors": [{"message": "Auto merge is not allowed"}]}`)
+			return
+		}
+		respond(w, `{"data": {}}`)
+	case r.URL.Path == repoPath+"/commits/abc/check-runs":
+		respond(w, `{"check_runs": %s}`, cmp.Or(f.checkRuns, "[]"))
+	case r.URL.Path == repoPath+"/commits/abc/status":
+		respond(w, `{"statuses": %s}`, cmp.Or(f.statuses, "[]"))
 	default:
 		http.Error(w, `{"message":"Not Found"}`, http.StatusNotFound)
 	}
@@ -284,6 +325,81 @@ func TestIssueAndBot(t *testing.T) {
 	want := Bot{Name: "my-factory[bot]", Email: "12345+my-factory[bot]@users.noreply.github.com"}
 	if bot != want {
 		t.Errorf("Bot = %+v, want %+v", bot, want)
+	}
+}
+
+func TestPullRequests(t *testing.T) {
+	ctx := context.Background()
+	app, fake := newTestApp(t, true)
+
+	ahead, err := app.CommitsAhead(ctx, testRepo, testBase, "factory/7")
+	if err != nil || ahead != 2 {
+		t.Errorf("CommitsAhead = %d, %v; want 2", ahead, err)
+	}
+	ahead, err = app.CommitsAhead(ctx, testRepo, testBase, "factory/9") // no such branch
+	if err != nil || ahead != 0 {
+		t.Errorf("CommitsAhead (missing branch) = %d, %v; want 0", ahead, err)
+	}
+
+	pr := NewPullRequest{Head: "factory/7", Base: testBase, Title: "Add a flag", Body: "Closes #7"}
+	n, err := app.OpenPullRequest(ctx, testRepo, pr)
+	if err != nil || n != 12 {
+		t.Fatalf("OpenPullRequest = %d, %v; want 12", n, err)
+	}
+	if len(fake.created) != 1 || !strings.Contains(fake.created[0], `"title":"Add a flag"`) {
+		t.Errorf("created = %v", fake.created)
+	}
+	fake.openPRs = `[{"number": 12}]`
+	if n, err := app.OpenPullRequest(ctx, testRepo, pr); err != nil || n != 12 || len(fake.created) != 1 {
+		t.Errorf("OpenPullRequest again = %d, %v, %d creations; want the open one, no new PR", n, err, len(fake.created))
+	}
+
+	if err := app.EnableAutoMerge(ctx, testRepo, 12); err != nil {
+		t.Fatal(err)
+	}
+	if len(fake.graphql) != 1 || !strings.Contains(fake.graphql[0], `"id":"PR_12"`) ||
+		!strings.Contains(fake.graphql[0], "mergeMethod: SQUASH") {
+		t.Errorf("graphql = %v", fake.graphql)
+	}
+	fake.gqlErrors = true
+	if err := app.EnableAutoMerge(ctx, testRepo, 12); err == nil || !strings.Contains(err.Error(), "not allowed") {
+		t.Errorf("EnableAutoMerge with GraphQL errors = %v", err)
+	}
+
+	got, err := app.PullRequest(ctx, testRepo, 12)
+	if err != nil || got != (PullRequest{Merged: true, HeadSHA: "abc"}) {
+		t.Errorf("PullRequest = %+v, %v", got, err)
+	}
+}
+
+func TestChecks(t *testing.T) {
+	const (
+		testOK      = `{"name": "test", "status": "completed", "conclusion": "success"}`
+		testBad     = `{"name": "test", "status": "completed", "conclusion": "failure"}`
+		testRunning = `{"name": "test", "status": "in_progress"}`
+		lintOK      = `{"context": "lint", "state": "success"}`
+		lintBad     = `{"context": "lint", "state": "error"}`
+	)
+	tests := []struct {
+		name, base, runs, statuses string
+		want                       Checks
+	}{
+		{"none required", "dev", "", "", Checks{State: ChecksPassed}},
+		{"all passed", testBase, "[" + testOK + "]", "[" + lintOK + "]", Checks{State: ChecksPassed}},
+		{"one missing", testBase, "[" + testOK + "]", "", Checks{State: ChecksPending}},
+		{"one running", testBase, "[" + testRunning + "]", "[" + lintOK + "]", Checks{State: ChecksPending}},
+		{"check run failed", testBase, "[" + testBad + "]", "[" + lintOK + "]", Checks{State: ChecksFailed, Failed: "test"}},
+		{"status failed", testBase, "[" + testRunning + "]", "[" + lintBad + "]", Checks{State: ChecksFailed, Failed: "lint"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			app, fake := newTestApp(t, true)
+			fake.checkRuns, fake.statuses = tt.runs, tt.statuses
+			got, err := app.Checks(context.Background(), testRepo, tt.base, "abc")
+			if err != nil || got != tt.want {
+				t.Errorf("Checks = %+v, %v; want %+v", got, err, tt.want)
+			}
+		})
 	}
 }
 

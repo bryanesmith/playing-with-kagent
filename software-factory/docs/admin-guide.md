@@ -245,7 +245,7 @@ session, so the agent remembers its work when it continues.
 |---|---|
 | `Pending` | Waiting for a free slot: fewer than `maxConcurrentRuns` runs in `Coding` or `AwaitingCI` |
 | `Coding` | The agent is working on an attempt. Starts only when the repo is `Ready`, its Agent is Ready, and a slot is free; the oldest `Pending` runs go first |
-| `AwaitingCI` | The PR is open; waiting for required checks |
+| `AwaitingCI` | The PR is open; waiting for the checks the base branch's rules require. With none required, the run moves on right away |
 | `InReview` | Checks passed; waiting for a human approval and merge |
 | `Done` | The PR merged |
 | `NeedsHuman` | The `NeedsHuman` condition says why: `Blocked` (the agent asked a question; the message has it) or `GaveUp` (`maxAttempts` failed attempts; the message has the last failure) |
@@ -368,7 +368,8 @@ kubectl -n kagent get factoryruns | grep -vE 'Done|Cancelled'              # in 
 ```
 
 `REASON` shows why a run is where it is: `Done` (the agent pushed its
-branch), `Blocked` or `GaveUp` (`NeedsHuman`), `NotLabeled` (`Cancelled`).
+branch), `Blocked` or `GaveUp` (`NeedsHuman`), `NotLabeled` or
+`PullRequestClosed` (`Cancelled`).
 
 **Events** (`kubectl -n kagent get events --field-selector involvedObject.kind=FactoryRepo`,
 or `describe`):
@@ -382,7 +383,12 @@ or `describe`):
 | FactoryRun | `Started` | An attempt started on the run's branch |
 | FactoryRun | `Done` | The agent pushed the branch; the message has the PR title |
 | FactoryRun | `Blocked` (Warning) | The agent asked a question; the message has it |
-| FactoryRun | `GaveUp` (Warning) | The attempt failed: the agent's task ended, its reply had no valid result, or it timed out |
+| FactoryRun | `GaveUp` (Warning) | The attempt failed: the agent's task ended, its reply had no valid result, it timed out, it pushed no commits, or a required check failed |
+| FactoryRun | `PullRequestOpened` | The PR is open; the message has its number |
+| FactoryRun | `AutoMergeFailed` (Warning) | GitHub refused auto-merge; the run goes on, and a human merges |
+| FactoryRun | `ChecksPassed` | Required checks passed; the run is `InReview` |
+| FactoryRun | `Merged` | The PR merged; the run is `Done` |
+| FactoryRun | `PullRequestClosed` | The PR was closed without merging; the run is `Cancelled` |
 
 ## Troubleshooting
 **An issue was labeled, but no run started:**

@@ -21,7 +21,8 @@ The guides describe the full design. What works so far:
 | Cancelling and restarting FactoryRuns on label changes | ✅ |
 | Per-repo kagent resources: git token Secret, EgressPolicy, Agent; shared ModelConfig and AgentTemplate; admission policy | ✅ |
 | Agent runs: slots, sessions, the agent pushes `factory/<n>`, `done`/`blocked` results, timeouts, session cleanup | ✅ |
-| Pull requests, CI, retries, comments, auto-merge | Not yet |
+| Pull requests: opening, auto-merge, required checks, merged or closed | ✅ |
+| Retries, `needs-human`, issue comments, the `retry` annotation | Not yet |
 
 ## Develop
 | Command | Does |

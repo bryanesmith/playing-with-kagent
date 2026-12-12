@@ -48,6 +48,9 @@ const ConditionCancelled = "Cancelled"
 // again restarts the run.
 const ReasonNotLabeled = "NotLabeled"
 
+// ReasonPullRequestClosed: the pull request was closed without merging.
+const ReasonPullRequestClosed = "PullRequestClosed"
+
 // ConditionAgentDone is True when the agent finished an attempt and reported
 // "done"; the message is the pull request title.
 const ConditionAgentDone = "AgentDone"

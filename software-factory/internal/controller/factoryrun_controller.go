@@ -73,6 +73,10 @@ func (r *FactoryRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		return r.start(ctx, &run)
 	case factoryv1alpha1.PhaseCoding:
 		return r.code(ctx, &run)
+	case factoryv1alpha1.PhaseAwaitingCI:
+		return r.awaitCI(ctx, &run)
+	case factoryv1alpha1.PhaseInReview, factoryv1alpha1.PhaseNeedsHuman:
+		return r.awaitMerge(ctx, &run)
 	case factoryv1alpha1.PhaseDone, factoryv1alpha1.PhaseCancelled:
 		return ctrl.Result{}, r.endSession(ctx, &run)
 	}
@@ -169,7 +173,7 @@ func (r *FactoryRunReconciler) slotFree(ctx context.Context, run *factoryv1alpha
 func (r *FactoryRunReconciler) code(ctx context.Context, run *factoryv1alpha1.FactoryRun) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
 	if meta.IsStatusConditionTrue(run.Status.Conditions, factoryv1alpha1.ConditionAgentDone) {
-		return ctrl.Result{}, nil // waiting for the pull request (phase 3)
+		return r.openPR(ctx, run)
 	}
 	if started := run.Status.AttemptStartTime; started != nil && time.Since(started.Time) > r.AttemptTimeout {
 		return ctrl.Result{}, r.giveUp(ctx, run, "The attempt timed out after %s", r.AttemptTimeout)
@@ -249,11 +253,18 @@ func (r *FactoryRunReconciler) record(ctx context.Context, run *factoryv1alpha1.
 	return r.Status().Patch(ctx, run, client.MergeFrom(orig))
 }
 
+// repoOf returns the run's FactoryRepo.
+func (r *FactoryRunReconciler) repoOf(ctx context.Context, run *factoryv1alpha1.FactoryRun) (*factoryv1alpha1.FactoryRepo, error) {
+	var repo factoryv1alpha1.FactoryRepo
+	err := r.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: run.Spec.RepoRef}, &repo)
+	return &repo, err
+}
+
 // message is what the agent gets for an attempt. The system prompt holds
 // the fixed rules; this holds the task.
 func (r *FactoryRunReconciler) message(ctx context.Context, run *factoryv1alpha1.FactoryRun) (string, error) {
-	var repo factoryv1alpha1.FactoryRepo
-	if err := r.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: run.Spec.RepoRef}, &repo); err != nil {
+	repo, err := r.repoOf(ctx, run)
+	if err != nil {
 		return "", err
 	}
 	issue, err := r.GitHub.Issue(ctx, repo.Spec.Repo, int(run.Spec.Issue))

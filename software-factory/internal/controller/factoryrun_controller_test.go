@@ -20,6 +20,7 @@ import (
 
 	factoryv1alpha1 "github.com/bryanesmith/playing-with-kagent/software-factory/api/v1alpha1"
 	"github.com/bryanesmith/playing-with-kagent/software-factory/internal/agent"
+	"github.com/bryanesmith/playing-with-kagent/software-factory/internal/githubapp"
 )
 
 // fakeAgents is an agent.Client with one session at most.
@@ -53,6 +54,9 @@ func (f *fakeAgents) DeleteSession(_ context.Context, id string) error {
 	return nil
 }
 
+// testCheck is the name of a required check.
+const testCheck = "test"
+
 // testSession is the first session fakeAgents creates.
 const testSession = "session-1"
 
@@ -65,6 +69,7 @@ var _ = Describe("FactoryRun Controller", func() {
 	var (
 		repoName string
 		agents   *fakeAgents
+		gh       *fakeGitHub
 		r        *FactoryRunReconciler
 	)
 
@@ -131,8 +136,9 @@ var _ = Describe("FactoryRun Controller", func() {
 		setAgentReady(metav1.ConditionTrue)
 
 		agents = &fakeAgents{}
+		gh = &fakeGitHub{}
 		r = &FactoryRunReconciler{Client: k8sClient, Scheme: k8sClient.Scheme(), Recorder: events.NewFakeRecorder(100),
-			APIReader: k8sClient, GitHub: &fakeGitHub{}, Agents: agents, AttemptTimeout: 30 * time.Minute}
+			APIReader: k8sClient, GitHub: gh, Agents: agents, AttemptTimeout: 30 * time.Minute}
 	})
 
 	AfterEach(func() {
@@ -266,6 +272,113 @@ var _ = Describe("FactoryRun Controller", func() {
 		run := getRun(7)
 		Expect(run.Status.Phase).To(Equal(factoryv1alpha1.PhaseCancelled)) // kept
 		Expect(run.Status.SessionID).To(Equal(testSession))                // so it can be deleted
+	})
+
+	Describe("the pull request", func() {
+		const reply = "Pushed.\n" + `{"status": "done", "title": "` + testTitle + `", "summary": "- Adds it"}`
+		agentDone := func() factoryv1alpha1.FactoryRunStatus {
+			s := coding(testSession, "task-1", time.Now())
+			s.Conditions = []metav1.Condition{{Type: factoryv1alpha1.ConditionAgentDone, Status: metav1.ConditionTrue,
+				Reason: factoryv1alpha1.ReasonDone, Message: testTitle, LastTransitionTime: metav1.Now()}}
+			return s
+		}
+		withPR := func(phase factoryv1alpha1.Phase) factoryv1alpha1.FactoryRunStatus {
+			s := agentDone()
+			s.Phase, s.PullRequest = phase, 12
+			return s
+		}
+		BeforeEach(func() {
+			agents.task = doneTask(reply)
+			gh.ahead = 1
+			gh.pr = githubapp.PullRequest{Open: true, HeadSHA: "abc"}
+		})
+
+		It("opens it, turns on auto-merge and waits for CI", func() {
+			gh.autoMerge = true
+			addRun(7, agentDone())
+			reconcileRun(7)
+			Expect(getRun(7).Status.PullRequest).To(Equal(int32(12)))
+			Expect(gh.openedPRs).To(Equal([]githubapp.NewPullRequest{{Head: "factory/7", Base: "main", Title: testTitle,
+				Body: "- Adds it\n\nCloses #7\n\n---\nOpened by the software factory."}}))
+
+			Expect(reconcileRun(7).RequeueAfter).To(Equal(waitForCI))
+			Expect(getRun(7).Status.Phase).To(Equal(factoryv1alpha1.PhaseAwaitingCI))
+			Expect(gh.autoMerged).To(Equal([]int{12}))
+		})
+
+		It("waits for CI even if auto-merge fails", func() {
+			gh.autoMerge, gh.autoMergeErr = true, errors.New("not allowed")
+			addRun(7, agentDone())
+			reconcileRun(7)
+			reconcileRun(7)
+			Expect(getRun(7).Status.Phase).To(Equal(factoryv1alpha1.PhaseAwaitingCI))
+		})
+
+		It("skips auto-merge when the repo doesn't allow it", func() {
+			addRun(7, agentDone())
+			reconcileRun(7)
+			reconcileRun(7)
+			Expect(gh.autoMerged).To(BeEmpty())
+		})
+
+		It("gives up when the branch has no new commits", func() {
+			gh.ahead = 0
+			addRun(7, agentDone())
+			reconcileRun(7)
+			c := needsHuman(getRun(7))
+			Expect(c.Message).To(ContainSubstring("no new commits"))
+			Expect(gh.openedPRs).To(BeEmpty())
+		})
+
+		DescribeTable("CI",
+			func(checks githubapp.Checks, want factoryv1alpha1.Phase, requeue time.Duration) {
+				gh.checks = checks
+				addRun(7, withPR(factoryv1alpha1.PhaseAwaitingCI))
+				Expect(reconcileRun(7).RequeueAfter).To(Equal(requeue))
+				Expect(getRun(7).Status.Phase).To(Equal(want))
+			},
+			Entry("pending", githubapp.Checks{State: githubapp.ChecksPending}, factoryv1alpha1.PhaseAwaitingCI, waitForCI),
+			Entry("passed", githubapp.Checks{State: githubapp.ChecksPassed}, factoryv1alpha1.PhaseInReview, waitForReview),
+			Entry("failed", githubapp.Checks{State: githubapp.ChecksFailed, Failed: testCheck},
+				factoryv1alpha1.PhaseNeedsHuman, time.Duration(0)),
+		)
+
+		It("names the failed check", func() {
+			gh.checks = githubapp.Checks{State: githubapp.ChecksFailed, Failed: testCheck}
+			addRun(7, withPR(factoryv1alpha1.PhaseAwaitingCI))
+			reconcileRun(7)
+			Expect(needsHuman(getRun(7)).Message).To(Equal(`The required check "test" failed`))
+		})
+
+		It("is Done when merged", func() {
+			gh.pr = githubapp.PullRequest{Merged: true}
+			addRun(7, withPR(factoryv1alpha1.PhaseInReview))
+			reconcileRun(7)
+			Expect(getRun(7).Status.Phase).To(Equal(factoryv1alpha1.PhaseDone))
+		})
+
+		It("is Cancelled when closed without merging", func() {
+			gh.pr = githubapp.PullRequest{}
+			addRun(7, withPR(factoryv1alpha1.PhaseAwaitingCI))
+			reconcileRun(7)
+			run := getRun(7)
+			Expect(run.Status.Phase).To(Equal(factoryv1alpha1.PhaseCancelled))
+			c := meta.FindStatusCondition(run.Status.Conditions, factoryv1alpha1.ConditionCancelled)
+			Expect(c.Reason).To(Equal(factoryv1alpha1.ReasonPullRequestClosed))
+			Expect(meta.FindStatusCondition(run.Status.Conditions, factoryv1alpha1.ConditionAgentDone)).To(BeNil())
+		})
+
+		It("is Done when a human merged it while the run needed them", func() {
+			gh.pr = githubapp.PullRequest{Merged: true}
+			status := withPR(factoryv1alpha1.PhaseNeedsHuman)
+			meta.SetStatusCondition(&status.Conditions, metav1.Condition{Type: factoryv1alpha1.ConditionNeedsHuman,
+				Status: metav1.ConditionTrue, Reason: factoryv1alpha1.ReasonGaveUp, Message: "failed"})
+			addRun(7, status)
+			reconcileRun(7)
+			run := getRun(7)
+			Expect(run.Status.Phase).To(Equal(factoryv1alpha1.PhaseDone))
+			Expect(meta.FindStatusCondition(run.Status.Conditions, factoryv1alpha1.ConditionNeedsHuman)).To(BeNil())
+		})
 	})
 
 	Describe("ending a run", func() {
