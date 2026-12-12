@@ -2,14 +2,18 @@ package controller
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -32,9 +36,20 @@ type fakeGitHub struct {
 	etag      string // served with the issue list; empty: no ETag
 	listErr   error
 	sentETags []string // ETags the client sent, one per list call
+
+	tokenTTL  time.Duration // how long minted git tokens last; 0 means 1 hour
+	gitTokens int           // git tokens minted
 }
 
 var _ githubapp.Client = (*fakeGitHub)(nil)
+
+// kagentObject returns an empty kagent object of the kind, for Get and DeleteAllOf.
+func kagentObject(kind string) *unstructured.Unstructured {
+	u := &unstructured.Unstructured{}
+	u.SetAPIVersion(kagentAPIVersion)
+	u.SetKind(kind)
+	return u
+}
 
 func (f *fakeGitHub) Installed(context.Context, string) (bool, error) {
 	return !f.notInstalled, f.err
@@ -54,6 +69,18 @@ func (f *fakeGitHub) RequiredApprovals(context.Context, string, string) (int, er
 
 func (f *fakeGitHub) LabelExists(_ context.Context, _, label string) (bool, error) {
 	return !f.noLabels[label], f.err
+}
+
+func (f *fakeGitHub) GitToken(context.Context, string) (githubapp.Token, error) {
+	if f.err != nil {
+		return githubapp.Token{}, f.err
+	}
+	f.gitTokens++
+	ttl := f.tokenTTL
+	if ttl == 0 {
+		ttl = time.Hour
+	}
+	return githubapp.Token{Value: fmt.Sprintf("ghs_%d", f.gitTokens), ExpiresAt: time.Now().Add(ttl)}, nil
 }
 
 func (f *fakeGitHub) ListLabeledIssues(_ context.Context, _, _, etag string) ([]githubapp.Issue, string, error) {
@@ -98,9 +125,12 @@ var _ = Describe("FactoryRepo Controller", func() {
 		repo := &factoryv1alpha1.FactoryRepo{}
 		Expect(k8sClient.Get(ctx, name, repo)).To(Succeed())
 		Expect(k8sClient.Delete(ctx, repo)).To(Succeed())
-		// envtest has no garbage collector, so delete the repo's runs too.
-		Expect(k8sClient.DeleteAllOf(ctx, &factoryv1alpha1.FactoryRun{}, client.InNamespace(namespace),
-			client.MatchingLabels{RepoLabel: name.Name})).To(Succeed())
+		// envtest has no garbage collector, so delete the repo's children too.
+		for _, child := range []client.Object{&factoryv1alpha1.FactoryRun{}, &corev1.Secret{},
+			kagentObject("Agent"), kagentObject("EgressPolicy")} {
+			Expect(k8sClient.DeleteAllOf(ctx, child, client.InNamespace(namespace),
+				client.MatchingLabels{RepoLabel: name.Name})).To(Succeed())
+		}
 	})
 
 	reconcileWith := func(gh *fakeGitHub) (reconcile.Result, *metav1.Condition) {
@@ -353,6 +383,77 @@ var _ = Describe("FactoryRepo Controller", func() {
 			By("even when the repo isn't Ready")
 			reconcileWith(&fakeGitHub{notInstalled: true})
 			Expect(activeRuns()).To(Equal(int32(2)))
+		})
+	})
+
+	Describe("kagent resources", func() {
+		get := func(obj client.Object, objName string) client.Object {
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: objName}, obj)).To(Succeed())
+			return obj
+		}
+		expectOwned := func(obj client.Object) {
+			Expect(obj.GetOwnerReferences()).To(HaveLen(1))
+			Expect(obj.GetOwnerReferences()[0].Name).To(Equal(name.Name))
+			Expect(obj.GetLabels()).To(HaveKeyWithValue(RepoLabel, name.Name))
+		}
+
+		It("creates the token Secret, EgressPolicy and Agent for a Ready repo", func() {
+			_, ready := reconcileWith(&fakeGitHub{})
+			Expect(ready.Status).To(Equal(metav1.ConditionTrue))
+
+			secret := get(&corev1.Secret{}, "factory-"+name.Name+"-token").(*corev1.Secret)
+			expectOwned(secret)
+			// The gateway sends "Basic <credential>", where credential is base64 of user:token.
+			Expect(secret.Data["credential"]).To(Equal(
+				[]byte(base64.StdEncoding.EncodeToString([]byte("x-access-token:ghs_1")))))
+
+			policy := get(kagentObject("EgressPolicy"), "factory-"+name.Name).(*unstructured.Unstructured)
+			expectOwned(policy)
+			dest, _, _ := unstructured.NestedSlice(policy.Object, "spec", "destinations")
+			Expect(dest).To(HaveLen(1))
+			Expect(dest[0]).To(HaveKeyWithValue("origin", "https://github.com"))
+
+			agent := get(kagentObject("Agent"), "factory-"+name.Name).(*unstructured.Unstructured)
+			expectOwned(agent)
+			tmpl, _, _ := unstructured.NestedString(agent.Object, "spec", "template", "ref", "name")
+			Expect(tmpl).To(Equal(AgentTemplateName))
+			harness, _, _ := unstructured.NestedString(agent.Object, "spec", "harnessRef", "name")
+			Expect(harness).To(Equal(HarnessName))
+		})
+
+		It("refreshes the git token only when it's about to expire", func() {
+			gh := &fakeGitHub{}
+			r := newReconciler(gh)
+			for range 2 {
+				_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: name})
+				Expect(err).NotTo(HaveOccurred())
+			}
+			Expect(gh.gitTokens).To(Equal(1))
+
+			gh.tokenTTL = 10 * time.Minute // within refreshBefore
+			r.forgetToken(name)
+			for range 2 {
+				_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: name})
+				Expect(err).NotTo(HaveOccurred())
+			}
+			Expect(gh.gitTokens).To(Equal(3))
+			secret := get(&corev1.Secret{}, "factory-"+name.Name+"-token").(*corev1.Secret)
+			Expect(secret.Data["credential"]).To(Equal(
+				[]byte(base64.StdEncoding.EncodeToString([]byte("x-access-token:ghs_3")))))
+		})
+
+		It("creates nothing for a repo that isn't Ready", func() {
+			gh := &fakeGitHub{noBranch: true}
+			reconcileWith(gh)
+			Expect(gh.gitTokens).To(BeZero())
+			err := k8sClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: "factory-" + name.Name},
+				kagentObject("Agent"))
+			Expect(apierrors.IsNotFound(err)).To(BeTrue())
+		})
+
+		It("reports a kagent failure as KagentSetupFailed", func() {
+			ready := notReadyFromError(fmt.Errorf("%w: apply Agent x: boom", errKagent))
+			Expect(ready.Reason).To(Equal(factoryv1alpha1.ReasonKagentSetupFailed))
 		})
 	})
 

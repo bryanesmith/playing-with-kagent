@@ -187,7 +187,7 @@ namespace. They are deleted with the FactoryRepo.
 
 | Resource | Name | Purpose |
 |---|---|---|
-| Secret | `factory-my-app-token` | GitHub App installation token for this repo only; refreshed before its 1-hour expiry |
+| Secret | `factory-my-app-token` | GitHub App installation token for this repo only, with Contents write only (clone and push); replaced 15 minutes before its 1-hour expiry |
 | EgressPolicy | `factory-my-app` | Allows `https://github.com` and injects the token as the `Authorization` header |
 | Agent | `factory-my-app` | AgentTemplate `factory-coder` and the Claude Code Harness, with the EgressPolicy above |
 
@@ -324,12 +324,13 @@ kubectl -n kagent get factoryrepo my-app -o jsonpath='{.status.conditions[?(@.ty
 ```
 
 Every `pollInterval`, and right away when its spec changes, the operator
-checks each repo's setup, then lists its open issues with the label and
+checks each repo's setup, updates its Secret, EgressPolicy and Agent (and
+its git token, when due), then lists its open issues with the label and
 creates a `Pending` FactoryRun for each issue that has none.
 `LAST POLL` is the last successful list. Unchanged lists cost no GitHub rate
 limit (the operator sends the last ETag). `Ready=False` shows the first
-problem found, in this order; a failed list shows `AuthFailed` or
-`GitHubUnavailable`:
+problem found, in this order; a failed agent setup shows `KagentSetupFailed`,
+and a failed list `AuthFailed` or `GitHubUnavailable`:
 
 | `Ready=False` reason | Fix |
 |---|---|
@@ -339,6 +340,7 @@ problem found, in this order; a failed list shows `AuthFailed` or
 | `LabelMissing` | Create the labels: `factory` (or the repo's `label`) and `needs-human` |
 | `ApprovalNotRequired` | The repo allows auto-merge, but no rule on the base branch requires at least 1 approval |
 | `GitHubUnavailable` | GitHub returned an error or couldn't be reached; the message has details. Retried every `pollInterval` |
+| `KagentSetupFailed` | The operator couldn't write the repo's Secret, EgressPolicy or Agent; the message has the API error. Check that kagent is installed and the chart's Role and admission policy are in place |
 
 To test end to end, label a small issue `factory` and wait for the factory's
 comment.
@@ -399,7 +401,7 @@ or `describe`):
 
 | Value | Default | Meaning |
 |---|---|---|
-| `model` | `claude-opus-5-5` | Model in ModelConfig `factory-model`. `claude-haiku-5-5` is much cheaper for testing |
+| `model` | `claude-opus-5-5` | Model in ModelConfig `factory-model`. `claude-haiku-5-5` is much cheaper for testing; `make deploy` uses it unless you set `MODEL=…` |
 | `pollInterval` | `60s` | How often each FactoryRepo checks its setup and polls for labeled issues |
 | `maxAttempts` | `3` | Attempts per run before `needs-human` |
 | `attemptTimeout` | `30m` | How long an attempt may take before it counts as failed |
@@ -418,7 +420,8 @@ or `describe`):
 | Prompt injection through the issue | Only collaborators can add the `factory` label. The agent sees only the title and body as they were at pickup, never comments. Its work still needs green checks and a human approval |
 | The operator reads kagent's Secrets | Its Role allows create, update and delete on Secrets in `kagent`, but not get or list. Its App key reaches it only as a file mounted into its pod; it can't read any Secret through the API |
 | The operator changes what the admin set up | Its Role can read FactoryRepos and write only their status. It can create FactoryRuns, but not delete them |
-| The operator overwrites kagent's resources | A ValidatingAdmissionPolicy allows its service account to write Secrets, Agents and EgressPolicies in `kagent` only when they're named `factory-*` |
+| The operator overwrites kagent's resources | A ValidatingAdmissionPolicy allows its service account to write Agents and EgressPolicies in `kagent` only when they're named `factory-*`, and Secrets only when they're named `factory-*-token` (so not `factory-anthropic` or kagent's own) |
+| A leaked git token | It can only clone and push to one repo (Contents write), and expires within an hour |
 
 ## Costs
 The factory doesn't track spending. Model usage is billed to the Anthropic

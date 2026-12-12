@@ -1,0 +1,27 @@
+# Shared kagent resources for all repos. Each FactoryRepo's Agent uses them.
+apiVersion: api.kagent.dev/v1alpha3
+kind: ModelConfig
+metadata:
+  name: factory-model
+  namespace: kagent
+  labels:
+    {{- include "factory.labels" . | nindent 4 }}
+spec:
+  provider: Anthropic
+  model: {{ required "model is required" .Values.model }}
+  apiKeySecret: {{ .Values.anthropic.apiKeySecret }}
+  apiKeySecretKey: ANTHROPIC_API_KEY
+---
+apiVersion: api.kagent.dev/v1alpha3
+kind: AgentTemplate
+metadata:
+  name: factory-coder
+  namespace: kagent
+  labels:
+    {{- include "factory.labels" . | nindent 4 }}
+spec:
+  description: Implements a GitHub issue and pushes a branch.
+  modelConfig:
+    name: factory-model
+  systemPrompt: |
+    {{- .Files.Get "files/system-prompt.md" | nindent 4 }}

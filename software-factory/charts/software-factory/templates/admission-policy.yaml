@@ -1,0 +1,48 @@
+# RBAC can't limit names by pattern, so this policy does: the operator may
+# write Secrets in kagent only if they're named factory-*-token, and Agents
+# and EgressPolicies only if they're named factory-*. This protects kagent's
+# own Secrets (and factory-anthropic) from the operator.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: factory-operator-names
+  labels:
+    {{- include "factory.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE, DELETE]
+        resources: [secrets]
+      - apiGroups: [api.kagent.dev]
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE, DELETE]
+        resources: [agents, egresspolicies]
+  matchConditions:
+    - name: is-factory-operator
+      expression: >-
+        request.userInfo.username ==
+        "system:serviceaccount:{{ .Release.Namespace }}:factory-operator"
+  validations:
+    - expression: >-
+        request.resource.resource == "secrets"
+        ? request.name.startsWith("factory-") && request.name.endsWith("-token")
+        : request.name.startsWith("factory-")
+      messageExpression: >-
+        "the factory operator may not write " + request.resource.resource + " named " + request.name
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: factory-operator-names
+  labels:
+    {{- include "factory.labels" . | nindent 4 }}
+spec:
+  policyName: factory-operator-names
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: kagent

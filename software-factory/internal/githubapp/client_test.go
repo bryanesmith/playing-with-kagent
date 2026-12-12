@@ -19,6 +19,7 @@ const (
 	testInstall  = 99
 	testToken    = "ghs_test"
 	testRepo     = "owner/app"
+	testRepoName = "app"
 	repoPath     = "/repos/owner/app"
 	issuesETag   = `"etag-1"`
 	labelFactory = "factory"
@@ -185,7 +186,7 @@ func TestRepoChecks(t *testing.T) {
 	if err := json.Unmarshal([]byte(fake.tokenBodies[0]), &body); err != nil {
 		t.Fatal(err)
 	}
-	if len(body.Repositories) != 1 || body.Repositories[0] != "app" {
+	if len(body.Repositories) != 1 || body.Repositories[0] != testRepoName {
 		t.Errorf("token repositories = %v, want [app]", body.Repositories)
 	}
 }
@@ -217,7 +218,7 @@ func TestListLabeledIssues(t *testing.T) {
 
 func TestBadRepoName(t *testing.T) {
 	app, _ := newTestApp(t, true)
-	for _, repo := range []string{"", "app", "/app", "owner/", "a/b/c"} {
+	for _, repo := range []string{"", testRepoName, "/app", "owner/", "a/b/c"} {
 		if _, err := app.Installed(context.Background(), repo); err == nil {
 			t.Errorf("Installed(%q): want an error", repo)
 		}
@@ -227,6 +228,35 @@ func TestBadRepoName(t *testing.T) {
 // respond writes a response body; write errors only matter to the client.
 func respond(w io.Writer, format string, args ...any) {
 	_, _ = fmt.Fprintf(w, format, args...)
+}
+
+func TestGitToken(t *testing.T) {
+	ctx := context.Background()
+	app, fake := newTestApp(t, true)
+
+	tok, err := app.GitToken(ctx, testRepo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tok.Value != testToken || time.Until(tok.ExpiresAt) < 50*time.Minute {
+		t.Errorf("GitToken = %+v, want %s expiring in ~1h", tok, testToken)
+	}
+	var body struct {
+		Repositories []string          `json:"repositories"`
+		Permissions  map[string]string `json:"permissions"`
+	}
+	if err := json.Unmarshal([]byte(fake.tokenBodies[0]), &body); err != nil {
+		t.Fatal(err)
+	}
+	if len(body.Repositories) != 1 || body.Repositories[0] != testRepoName ||
+		len(body.Permissions) != 1 || body.Permissions["contents"] != "write" {
+		t.Errorf("token request = %s, want repo app with contents:write only", fake.tokenBodies[0])
+	}
+
+	app, _ = newTestAppWith(t, &fakeGitHub{t: t, installed: true, tokenFails: true})
+	if _, err := app.GitToken(ctx, testRepo); !errors.Is(err, ErrAuth) {
+		t.Errorf("no token: want ErrAuth, got %v", err)
+	}
 }
 
 func TestAuthErrors(t *testing.T) {

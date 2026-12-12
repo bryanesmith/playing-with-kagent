@@ -43,8 +43,9 @@ type FactoryRepoReconciler struct {
 	GitHub       githubapp.Client
 	PollInterval time.Duration
 
-	mu    sync.Mutex
-	polls map[types.NamespacedName]lastPoll
+	mu          sync.Mutex
+	polls       map[types.NamespacedName]lastPoll
+	tokenExpiry map[types.NamespacedName]time.Time // when each repo's git token expires
 }
 
 // lastPoll is a repo's last issue list, kept in memory. After a restart the
@@ -64,8 +65,9 @@ type lastPoll struct {
 // +kubebuilder:rbac:groups=factory.bryanesmith.github.io,resources=factoryruns/status,verbs=update,namespace=kagent
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch,namespace=kagent
 
-// Reconcile runs the setup checks, polls labeled issues, creates runs for new
-// ones, and updates the status.
+// Reconcile runs the setup checks, keeps the repo's kagent resources and git
+// token current, polls labeled issues, creates runs for new ones, and updates
+// the status.
 func (r *FactoryRepoReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
 
@@ -73,6 +75,7 @@ func (r *FactoryRepoReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	if err := r.Get(ctx, req.NamespacedName, &repo); err != nil {
 		if apierrors.IsNotFound(err) {
 			r.forgetPoll(req.NamespacedName)
+			r.forgetToken(req.NamespacedName)
 		}
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
@@ -81,6 +84,11 @@ func (r *FactoryRepoReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	var issues []githubapp.Issue
 	polled := false
 	ready := r.checkSetup(ctx, &repo.Spec)
+	if ready.Status == metav1.ConditionTrue {
+		if err := r.syncKagent(ctx, &repo); err != nil {
+			ready = notReadyFromError(err)
+		}
+	}
 	if ready.Status == metav1.ConditionTrue {
 		var err error
 		issues, err = r.poll(ctx, req.NamespacedName, &repo.Spec)
@@ -336,8 +344,11 @@ func notReady(reason, format string, args ...any) metav1.Condition {
 		Reason: reason, Message: fmt.Sprintf(format, args...)}
 }
 
-// notReadyFromError turns a GitHub error into a Ready=False condition.
+// notReadyFromError turns a GitHub or kagent error into a Ready=False condition.
 func notReadyFromError(err error) metav1.Condition {
+	if errors.Is(err, errKagent) {
+		return notReady(factoryv1alpha1.ReasonKagentSetupFailed, "%v", err)
+	}
 	if errors.Is(err, githubapp.ErrAuth) {
 		return notReady(factoryv1alpha1.ReasonAuthFailed, "%v", err)
 	}

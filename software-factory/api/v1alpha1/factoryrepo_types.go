@@ -48,6 +48,7 @@ const (
 	ReasonApprovalNotRequired = "ApprovalNotRequired"
 	ReasonAuthFailed          = "AuthFailed"
 	ReasonGitHubUnavailable   = "GitHubUnavailable"
+	ReasonKagentSetupFailed   = "KagentSetupFailed"
 )
 
 // FactoryRepoStatus is the observed state of a FactoryRepo.

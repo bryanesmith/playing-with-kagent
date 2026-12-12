@@ -19,7 +19,8 @@ The guides describe the full design. What works so far:
 | Polling labeled issues | ✅ |
 | Creating `Pending` FactoryRuns, counting `activeRuns` | ✅ |
 | Cancelling and restarting FactoryRuns on label changes | ✅ |
-| Agent runs (kagent resources, egress, `factory-anthropic`) | Not yet |
+| Per-repo kagent resources: git token Secret, EgressPolicy, Agent; shared ModelConfig and AgentTemplate; admission policy | ✅ |
+| Agent runs (sessions, results) | Not yet |
 | Pull requests, CI, retries, comments, auto-merge | Not yet |
 
 ## Develop

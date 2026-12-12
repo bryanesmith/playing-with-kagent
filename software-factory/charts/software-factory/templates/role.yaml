@@ -6,6 +6,21 @@ metadata:
   namespace: kagent
 rules:
 - apiGroups:
+  - ""
+  resources:
+  - secrets
+  verbs:
+  - create
+  - patch
+- apiGroups:
+  - api.kagent.dev
+  resources:
+  - agents
+  - egresspolicies
+  verbs:
+  - create
+  - patch
+- apiGroups:
   - events.k8s.io
   resources:
   - events

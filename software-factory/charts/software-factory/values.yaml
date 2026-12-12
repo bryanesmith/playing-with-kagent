@@ -19,3 +19,10 @@ githubApp:
   id: ""
   # Secret in the release namespace with the App's private key as private-key.pem.
   privateKeySecret: factory-github-app
+
+# Model for the coding agent (ModelConfig factory-model).
+model: claude-opus-5-5
+
+anthropic:
+  # Secret in the kagent namespace with ANTHROPIC_API_KEY.
+  apiKeySecret: factory-anthropic

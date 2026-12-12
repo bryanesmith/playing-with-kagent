@@ -4,6 +4,8 @@ IMG ?= ghcr.io/bryanesmith/factory-operator:dev
 # Local kind cluster with kagent. Its own kubeconfig, so cluster targets
 # never use whatever context is current. Override with make KUBECONFIG=...
 KIND_CLUSTER ?= software-factory
+# The coding agent's model for make deploy: cheap while developing.
+MODEL ?= claude-haiku-5-5
 KIND_NODE_IMAGE ?= kindest/node:v1.37.0
 KAGENT_VERSION ?= 1.0.1
 KUBECONFIG := $(HOME)/.kube/software-factory.yaml
@@ -119,7 +121,7 @@ cluster: ## Fail unless the kind cluster's kubeconfig exists.
 deploy: chart cluster image ## Build the image, then install or upgrade the chart in the kind cluster. Needs GITHUB_APP_ID.
 	@[ -n "$(GITHUB_APP_ID)" ] || { echo "Set GITHUB_APP_ID"; exit 1; }
 	helm upgrade --install factory $(CHART) -n factory-system --create-namespace \
-		--set image.tag=dev --set githubApp.id=$(GITHUB_APP_ID)
+		--set image.tag=dev --set githubApp.id=$(GITHUB_APP_ID) --set model=$(MODEL)
 	$(KUBECTL) -n factory-system rollout restart deploy/factory-operator
 	$(KUBECTL) -n factory-system rollout status deploy/factory-operator --timeout=2m
 

@@ -42,6 +42,15 @@ type Client interface {
 	// label, and the ETag to pass next time. If nothing changed since etag,
 	// it returns ErrNotModified, which doesn't count against the rate limit.
 	ListLabeledIssues(ctx context.Context, repo, label, etag string) ([]Issue, string, error)
+	// GitToken mints a token for the agent's git clone and push: this repo
+	// only, Contents write only, valid for 1 hour.
+	GitToken(ctx context.Context, repo string) (Token, error)
+}
+
+// Token is an installation token and when it expires.
+type Token struct {
+	Value     string
+	ExpiresAt time.Time
 }
 
 // Repository holds the repo settings the factory checks.
@@ -164,6 +173,31 @@ func (a *App) repoClient(ctx context.Context, repo string) (*github.Client, stri
 	a.repos[repo] = c
 	a.mu.Unlock()
 	return c, owner, name, nil
+}
+
+// GitToken implements Client. The token is minted fresh on each call; the
+// operator's own API calls use a different, cached token.
+func (a *App) GitToken(ctx context.Context, repo string) (Token, error) {
+	_, name, err := splitRepo(repo)
+	if err != nil {
+		return Token{}, err
+	}
+	id, err := a.installationID(ctx, repo)
+	if err != nil {
+		return Token{}, err
+	}
+	write := "write"
+	t, resp, err := a.apps.Apps.CreateInstallationToken(ctx, id, &github.InstallationTokenOptions{
+		Repositories: []string{name},
+		Permissions:  &github.InstallationPermissions{Contents: &write},
+	})
+	if err != nil {
+		if resp != nil && resp.StatusCode < http.StatusInternalServerError {
+			return Token{}, fmt.Errorf("mint git token for %s: %w: %w", repo, ErrAuth, err)
+		}
+		return Token{}, fmt.Errorf("mint git token for %s: %w", repo, err)
+	}
+	return Token{Value: t.GetToken(), ExpiresAt: t.GetExpiresAt().Time}, nil
 }
 
 // forget drops a repo's cached client when its token can't be minted, e.g.
