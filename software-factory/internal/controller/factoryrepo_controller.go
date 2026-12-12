@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 	"time"
 
@@ -16,6 +17,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
@@ -26,9 +28,12 @@ import (
 // NeedsHumanLabel is the issue label the factory adds when it needs a person.
 const NeedsHumanLabel = "needs-human"
 
+// RepoLabel is the FactoryRun label that names its FactoryRepo.
+const RepoLabel = "factory.bryanesmith.github.io/repo"
+
 // FactoryRepoReconciler checks each FactoryRepo's GitHub setup every
-// PollInterval, reports it in the Ready condition, and polls the repo's
-// labeled issues.
+// PollInterval, reports it in the Ready condition, polls the repo's labeled
+// issues and creates a FactoryRun for each new one.
 type FactoryRepoReconciler struct {
 	client.Client
 	Scheme       *runtime.Scheme
@@ -50,8 +55,11 @@ type lastPoll struct {
 // +kubebuilder:rbac:groups=factory.bryanesmith.github.io,resources=factoryrepos,verbs=get;list;watch;create;update;patch;delete,namespace=kagent
 // +kubebuilder:rbac:groups=factory.bryanesmith.github.io,resources=factoryrepos/status,verbs=get;update;patch,namespace=kagent
 // +kubebuilder:rbac:groups=factory.bryanesmith.github.io,resources=factoryrepos/finalizers,verbs=update,namespace=kagent
+// +kubebuilder:rbac:groups=factory.bryanesmith.github.io,resources=factoryruns,verbs=get;list;watch;create,namespace=kagent
+// +kubebuilder:rbac:groups=factory.bryanesmith.github.io,resources=factoryruns/status,verbs=get;update;patch,namespace=kagent
 
-// Reconcile runs the setup checks and updates the Ready condition.
+// Reconcile runs the setup checks, polls labeled issues, creates runs for new
+// ones, and updates the status.
 func (r *FactoryRepoReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
 
@@ -64,9 +72,11 @@ func (r *FactoryRepoReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	}
 	before := repo.Status.DeepCopy()
 
+	var issues []githubapp.Issue
 	ready := r.checkSetup(ctx, &repo.Spec)
 	if ready.Status == metav1.ConditionTrue {
-		issues, err := r.poll(ctx, req.NamespacedName, &repo.Spec)
+		var err error
+		issues, err = r.poll(ctx, req.NamespacedName, &repo.Spec)
 		if err != nil {
 			ready = notReadyFromError(err)
 		} else {
@@ -75,6 +85,11 @@ func (r *FactoryRepoReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 			log.V(1).Info("Polled", "issues", len(issues))
 		}
 	}
+	active, err := r.syncRuns(ctx, &repo, issues)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	repo.Status.ActiveRuns = active
 	ready.ObservedGeneration = repo.Generation
 	readyChanged := meta.SetStatusCondition(&repo.Status.Conditions, ready)
 	if !equality.Semantic.DeepEqual(before, &repo.Status) {
@@ -162,6 +177,81 @@ func (r *FactoryRepoReconciler) poll(ctx context.Context, key types.NamespacedNa
 	r.polls[key] = lastPoll{label: spec.Label, etag: etag, issues: issues}
 	r.mu.Unlock()
 	return issues, nil
+}
+
+// syncRuns creates a Pending FactoryRun for each issue that doesn't have one
+// yet, and returns how many of the repo's runs hold a slot.
+func (r *FactoryRepoReconciler) syncRuns(ctx context.Context, repo *factoryv1alpha1.FactoryRepo,
+	issues []githubapp.Issue) (int32, error) {
+	log := logf.FromContext(ctx)
+
+	var runs factoryv1alpha1.FactoryRunList
+	if err := r.List(ctx, &runs, client.InNamespace(repo.Namespace),
+		client.MatchingLabels{RepoLabel: repo.Name}); err != nil {
+		return 0, fmt.Errorf("list runs: %w", err)
+	}
+
+	hasRun := map[int32]bool{}
+	var active int32
+	for i := range runs.Items {
+		run := &runs.Items[i]
+		hasRun[run.Spec.Issue] = true
+		if run.Status.Phase == "" {
+			if err := r.setPending(ctx, run); err != nil {
+				return 0, err
+			}
+		}
+		if holdsSlot(run.Status.Phase) {
+			active++
+		}
+	}
+
+	for _, issue := range issues {
+		if issue.Number < 1 || issue.Number > math.MaxInt32 {
+			continue
+		}
+		number := int32(issue.Number)
+		if hasRun[number] {
+			continue
+		}
+		run := &factoryv1alpha1.FactoryRun{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      fmt.Sprintf("%s-%d", repo.Name, number),
+				Namespace: repo.Namespace,
+				Labels:    map[string]string{RepoLabel: repo.Name},
+			},
+			Spec: factoryv1alpha1.FactoryRunSpec{RepoRef: repo.Name, Issue: number},
+		}
+		if err := controllerutil.SetControllerReference(repo, run, r.Scheme); err != nil {
+			return 0, err
+		}
+		if err := r.Create(ctx, run); err != nil {
+			if apierrors.IsAlreadyExists(err) {
+				continue // the cache hadn't seen it yet
+			}
+			return 0, fmt.Errorf("create run for issue #%d: %w", number, err)
+		}
+		if err := r.setPending(ctx, run); err != nil {
+			return 0, err
+		}
+		log.Info("Created run", "run", run.Name, "issue", number)
+	}
+	return active, nil
+}
+
+// setPending sets a new run's phase. Status can't be set on create.
+func (r *FactoryRepoReconciler) setPending(ctx context.Context, run *factoryv1alpha1.FactoryRun) error {
+	run.Status.Phase = factoryv1alpha1.PhasePending
+	if err := r.Status().Update(ctx, run); err != nil {
+		return fmt.Errorf("set run %s Pending: %w", run.Name, err)
+	}
+	return nil
+}
+
+// holdsSlot reports whether a run in this phase counts toward
+// maxConcurrentRuns: the agent or CI is working on it.
+func holdsSlot(phase factoryv1alpha1.Phase) bool {
+	return phase == factoryv1alpha1.PhaseCoding || phase == factoryv1alpha1.PhaseAwaitingCI
 }
 
 func (r *FactoryRepoReconciler) forgetPoll(key types.NamespacedName) {

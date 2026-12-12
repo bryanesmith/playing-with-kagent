@@ -11,6 +11,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	factoryv1alpha1 "github.com/bryanesmith/playing-with-kagent/software-factory/api/v1alpha1"
@@ -81,6 +82,9 @@ var _ = Describe("FactoryRepo Controller", func() {
 		repo := &factoryv1alpha1.FactoryRepo{}
 		Expect(k8sClient.Get(ctx, name, repo)).To(Succeed())
 		Expect(k8sClient.Delete(ctx, repo)).To(Succeed())
+		// envtest has no garbage collector, so delete the repo's runs too.
+		Expect(k8sClient.DeleteAllOf(ctx, &factoryv1alpha1.FactoryRun{}, client.InNamespace(namespace),
+			client.MatchingLabels{RepoLabel: name.Name})).To(Succeed())
 	})
 
 	reconcileWith := func(gh *fakeGitHub) (reconcile.Result, *metav1.Condition) {
@@ -184,6 +188,82 @@ var _ = Describe("FactoryRepo Controller", func() {
 			_, err = r.poll(ctx, name, spec)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(gh.sentETags[3]).To(BeEmpty())
+		})
+	})
+
+	Describe("runs", func() {
+		listRuns := func() []factoryv1alpha1.FactoryRun {
+			var runs factoryv1alpha1.FactoryRunList
+			Expect(k8sClient.List(ctx, &runs, client.InNamespace(namespace),
+				client.MatchingLabels{RepoLabel: name.Name})).To(Succeed())
+			return runs.Items
+		}
+		activeRuns := func() int32 {
+			repo := &factoryv1alpha1.FactoryRepo{}
+			Expect(k8sClient.Get(ctx, name, repo)).To(Succeed())
+			return repo.Status.ActiveRuns
+		}
+		// addRun creates a run for the repo in the given phase.
+		addRun := func(issue int32, phase factoryv1alpha1.Phase) {
+			run := &factoryv1alpha1.FactoryRun{
+				ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("%s-%d", name.Name, issue), Namespace: namespace,
+					Labels: map[string]string{RepoLabel: name.Name}},
+				Spec: factoryv1alpha1.FactoryRunSpec{RepoRef: name.Name, Issue: issue},
+			}
+			Expect(k8sClient.Create(ctx, run)).To(Succeed())
+			if phase != "" {
+				run.Status.Phase = phase
+				Expect(k8sClient.Status().Update(ctx, run)).To(Succeed())
+			}
+		}
+
+		It("creates a Pending run for each labeled issue", func() {
+			reconcileWith(&fakeGitHub{issues: []githubapp.Issue{{Number: 7}, {Number: 9}}})
+
+			runs := listRuns()
+			Expect(runs).To(HaveLen(2))
+			for _, run := range runs {
+				Expect(run.Name).To(Equal(fmt.Sprintf("%s-%d", name.Name, run.Spec.Issue)))
+				Expect(run.Spec.RepoRef).To(Equal(name.Name))
+				Expect(run.Status.Phase).To(Equal(factoryv1alpha1.PhasePending))
+				Expect(run.OwnerReferences).To(HaveLen(1))
+				Expect(run.OwnerReferences[0].Name).To(Equal(name.Name))
+				Expect(*run.OwnerReferences[0].Controller).To(BeTrue())
+			}
+			Expect(activeRuns()).To(BeZero())
+		})
+
+		It("doesn't create a second run for an issue", func() {
+			addRun(7, factoryv1alpha1.PhaseDone)
+			reconcileWith(&fakeGitHub{issues: []githubapp.Issue{{Number: 7}}})
+			runs := listRuns()
+			Expect(runs).To(HaveLen(1))
+			Expect(runs[0].Status.Phase).To(Equal(factoryv1alpha1.PhaseDone))
+		})
+
+		It("doesn't create runs for a repo that isn't Ready", func() {
+			reconcileWith(&fakeGitHub{noBranch: true, issues: []githubapp.Issue{{Number: 7}}})
+			Expect(listRuns()).To(BeEmpty())
+		})
+
+		It("sets Pending on a run without a phase", func() {
+			addRun(7, "")
+			reconcileWith(&fakeGitHub{})
+			Expect(listRuns()[0].Status.Phase).To(Equal(factoryv1alpha1.PhasePending))
+		})
+
+		It("counts runs that hold a slot in activeRuns", func() {
+			addRun(1, factoryv1alpha1.PhaseCoding)
+			addRun(2, factoryv1alpha1.PhaseAwaitingCI)
+			addRun(3, factoryv1alpha1.PhaseInReview)
+			addRun(4, factoryv1alpha1.PhaseNeedsHuman)
+			addRun(5, factoryv1alpha1.PhaseDone)
+			addRun(6, factoryv1alpha1.PhaseCancelled)
+			addRun(7, factoryv1alpha1.PhasePending)
+
+			By("even when the repo isn't Ready")
+			reconcileWith(&fakeGitHub{notInstalled: true})
+			Expect(activeRuns()).To(Equal(int32(2)))
 		})
 	})
 

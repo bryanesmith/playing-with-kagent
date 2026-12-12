@@ -17,7 +17,8 @@ The guides describe the full design. What works so far:
 | GitHub App authentication, one token per repo | ✅ |
 | Repo setup checks (`Ready` condition) | ✅ |
 | Polling labeled issues | ✅ |
-| Creating and cancelling FactoryRuns | Not yet |
+| Creating `Pending` FactoryRuns, counting `activeRuns` | ✅ |
+| Cancelling FactoryRuns | Not yet |
 | Agent runs (kagent resources, egress, `factory-anthropic`) | Not yet |
 | Pull requests, CI, retries, comments, auto-merge | Not yet |
 

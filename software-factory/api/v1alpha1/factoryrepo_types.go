@@ -77,6 +77,8 @@ type FactoryRepoStatus struct {
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 
 // FactoryRepo is a GitHub repo the factory works on. One per repo.
+// Its name is a label value on its runs, so it's limited to 63 characters.
+// +kubebuilder:validation:XValidation:rule="size(self.metadata.name) <= 63",message="name must be at most 63 characters"
 type FactoryRepo struct {
 	metav1.TypeMeta `json:",inline"`
 

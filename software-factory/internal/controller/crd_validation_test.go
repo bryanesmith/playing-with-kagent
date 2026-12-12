@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"strings"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -52,6 +53,11 @@ var _ = Describe("CRD validation", func() {
 			Entry("extra segment", "owner/my-app/extra"),
 			Entry("URL", "https://github.com/owner/my-app"),
 		)
+
+		It("rejects a name over 63 characters", func() {
+			Expect(k8sClient.Create(ctx, newRepo(strings.Repeat("a", 64), "owner/my-app"))).
+				To(MatchError(ContainSubstring("at most 63 characters")))
+		})
 
 		It("rejects maxConcurrentRuns out of range", func() {
 			repo := newRepo("bad-max", "owner/my-app")

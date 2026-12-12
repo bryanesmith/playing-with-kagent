@@ -37,7 +37,9 @@ spec:
     name: v1alpha1
     schema:
       openAPIV3Schema:
-        description: FactoryRepo is a GitHub repo the factory works on. One per repo.
+        description: |-
+          FactoryRepo is a GitHub repo the factory works on. One per repo.
+          Its name is a label value on its runs, so it's limited to 63 characters.
         properties:
           apiVersion:
             description: |-
@@ -167,6 +169,9 @@ spec:
         required:
         - spec
         type: object
+        x-kubernetes-validations:
+        - message: name must be at most 63 characters
+          rule: size(self.metadata.name) <= 63
     served: true
     storage: true
     subresources:

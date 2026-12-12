@@ -157,7 +157,8 @@ Two CRDs. Factory-wide defaults are Helm values of the operator, not a
 third CRD.
 
 ### FactoryRepo
-One per repo; created by the admin.
+One per repo; created by the admin. The name is at most 63 characters (it's
+a label value on the repo's runs).
 
 ```yaml
 apiVersion: factory.bryanesmith.github.io/v1alpha1
@@ -177,7 +178,7 @@ status:
       reason: SetUp
       message: The repo is set up
   lastPollTime: "2026-12-10T15:00:00Z"
-  activeRuns: 1
+  activeRuns: 1                # runs in Coding or AwaitingCI
 ```
 
 ### Per-repo resources
@@ -233,7 +234,7 @@ status:
 
 | Phase | Means |
 |---|---|
-| `Pending` | Waiting for a free slot (`maxConcurrentRuns`) |
+| `Pending` | Waiting for a free slot: fewer than `maxConcurrentRuns` runs in `Coding` or `AwaitingCI` |
 | `Coding` | The agent is working on an attempt |
 | `AwaitingCI` | The PR is open; waiting for required checks |
 | `InReview` | Checks passed; waiting for a human approval and merge |
@@ -323,7 +324,8 @@ kubectl -n kagent get factoryrepo my-app -o jsonpath='{.status.conditions[?(@.ty
 ```
 
 Every `pollInterval`, and right away when its spec changes, the operator
-checks each repo's setup, then lists its open issues with the label.
+checks each repo's setup, then lists its open issues with the label and
+creates a `Pending` FactoryRun for each issue that has none.
 `LAST POLL` is the last successful list. Unchanged lists cost no GitHub rate
 limit (the operator sends the last ETag). `Ready=False` shows the first
 problem found, in this order; a failed list shows `AuthFailed` or
