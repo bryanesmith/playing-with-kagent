@@ -47,12 +47,48 @@ must be in the same namespace as its Harness. The operator runs in
 `factory-system`.
 
 ## Installation
-**Prerequisites:** a kind cluster with kagent 1.0.1 (which includes Agent
-Substrate), plus `kubectl`, `helm` and `gh`.
+The factory runs on a local kind cluster and is built from source. Run the
+commands from `software-factory/` in a clone of this repo. Steps marked
+**(macOS)** have Linux equivalents.
 
-1. **Create the GitHub App:** Settings → Developer settings → GitHub Apps →
+**Prerequisites:**
+
+| Tool | Version | Install (macOS) |
+|---|---|---|
+| Docker | Docker Desktop or colima, running | [docker.com](https://www.docker.com/products/docker-desktop/) or `brew install colima docker` |
+| kind | 0.33+ | `brew install kind` |
+| kubectl | 1.37 | `brew install kubectl` |
+| helm | 3.16+ | `brew install helm` |
+| gh | any; logged in with `gh auth login` | `brew install gh` |
+| Go | the version in `go.mod` | `brew install go` |
+| kagent CLI | 1.0.1 | The [official install script](https://kagent.dev/install) |
+| Anthropic API key | | [Anthropic Console](https://console.anthropic.com) |
+
+1. **Create the cluster and install kagent:**
+   ```bash
+   export ANTHROPIC_API_KEY=…     # read by kagent install
+   make kind-up
+   export KUBECONFIG=~/.kube/software-factory.yaml
+   ```
+   This creates the kind cluster `software-factory` with its own kubeconfig,
+   then runs `kagent install --provider Anthropic` (kagent and Agent
+   Substrate). Every `kubectl`, `helm` and `make` command in this guide uses
+   that kubeconfig, never your current context (`make` sets it itself).
+
+   **(macOS)** To keep the key in Keychain rather than in your shell history:
+   ```bash
+   security add-generic-password -U -a "$USER" -s anthropic-api-key -w   # prompts for the key
+   export ANTHROPIC_API_KEY="$(security find-generic-password -s anthropic-api-key -w)"
+   ```
+2. **Create the GitHub App:** Settings → Developer settings → GitHub Apps →
    New GitHub App.
-   - Webhook: off (the factory polls).
+   - Name: any name not taken on GitHub. Commits and comments show it as
+     `<name>[bot]`.
+   - Homepage URL: any URL, e.g. this repo's.
+   - Identifying and authorizing users: leave "Request user authorization
+     (OAuth)" off and the Callback URL empty. The App acts as itself, never
+     on behalf of a user.
+   - Webhook: uncheck **Active** (the factory polls).
    - Where it can be installed: only on this account.
    - Repository permissions:
 
@@ -65,9 +101,16 @@ Substrate), plus `kubectl`, `helm` and `gh`.
      | Checks, Commit statuses, Actions | Read | CI results and logs |
      | Administration | Read | Check the `main` ruleset during setup checks |
 
-     No other permissions. Without Workflows, the agent can't change CI.
-   - Note the App ID, then generate and download a private key.
-2. **Create the Secrets:**
+     No other permissions and no organization or account permissions.
+     Without Workflows, the agent can't change CI.
+   - Create the App and note its **App ID** (the chart's `githubApp.id`).
+   - Generate a private key. A `.pem` file downloads; anyone holding it can
+     act as the App. Keep a copy in a password manager or keychain, and
+     delete the download once the Secret exists.
+
+   Install the App on each repo when you onboard it (see
+   [Onboarding](#onboarding)).
+3. **Create the Secrets:**
    ```bash
    kubectl create namespace factory-system
    kubectl -n factory-system create secret generic factory-github-app \
@@ -75,23 +118,38 @@ Substrate), plus `kubectl`, `helm` and `gh`.
    kubectl -n kagent create secret generic factory-anthropic \
      --from-literal=ANTHROPIC_API_KEY="$ANTHROPIC_API_KEY"
    ```
-3. **Install the chart:**
+   **(macOS)** To keep the App key in Keychain and delete the `.pem`. It's
+   stored base64-encoded, because Keychain prints multi-line values as hex:
    ```bash
-   helm install factory ./charts/software-factory -n factory-system \
-     --set githubApp.id=<app-id>
+   security add-generic-password -U -a "$USER" -s factory-github-app-key \
+     -w "$(base64 -i path/to/app-private-key.pem)"
+   kubectl -n factory-system create secret generic factory-github-app \
+     --from-file=private-key.pem=<(security find-generic-password -s factory-github-app-key -w | base64 -d)
    ```
-4. **Check it:**
+4. **Build and install the operator:**
+   ```bash
+   GITHUB_APP_ID=<app-id> make deploy
+   ```
+   This builds the image, loads it into kind, and runs `helm upgrade
+   --install factory ./charts/software-factory -n factory-system`. To change
+   other [Helm values](#configuration) afterwards:
+   ```bash
+   helm upgrade factory ./charts/software-factory -n factory-system --reuse-values --set <value>=<x>
+   ```
+5. **Check it:**
    ```bash
    kubectl -n factory-system get deploy factory-operator        # READY 1/1
+   kubectl -n factory-system logs deploy/factory-operator       # "Starting manager", no errors
    kubectl -n kagent get agenttemplate factory-coder
    kubectl -n kagent get modelconfig factory-model
    ```
 
-**Upgrade:** Helm installs the CRDs but never upgrades them. Apply them
-first, then upgrade the chart:
+**Upgrade:** pull the new source, then apply the CRDs first (Helm installs
+them but never upgrades them) and redeploy:
 ```bash
-kubectl apply -f ./charts/software-factory/crds
-helm upgrade factory ./charts/software-factory -n factory-system --reuse-values
+git pull
+make install
+GITHUB_APP_ID=<app-id> make deploy
 ```
 
 ## Custom resources
@@ -232,7 +290,7 @@ re-adding the `factory` label starts over with a new session.
    (optional).
 2. **Install the GitHub App on the repo:** Settings → Applications → the
    factory App → Configure, then add the repo.
-3. **Create the labels:**
+3. **Create the labels** (needs `gh auth login` with access to the repo):
    ```bash
    gh label create factory --repo owner/my-app
    gh label create needs-human --repo owner/my-app
@@ -310,6 +368,7 @@ kubectl -n kagent get factoryruns | grep -vE 'Done|Cancelled'              # in 
 | Model, polling, attempts | Helm values (below) | `helm upgrade`; new attempts use them |
 | Agent system prompt | `charts/software-factory/files/system-prompt.md` | Edit, then `helm upgrade`; new runs use it |
 | Which repos the factory can reach | GitHub App installation | Add or remove repos in GitHub |
+| GitHub App private key | Secret `factory-github-app` | Generate a new key in the App's settings, replace the Secret, `kubectl -n factory-system rollout restart deploy/factory-operator` (the key is read at startup), then delete the old key in GitHub |
 | Offboard a repo | FactoryRepo | `kubectl -n kagent delete factoryrepo my-app` (cancels its runs), then remove the repo from the App |
 
 **Helm values:**
@@ -333,7 +392,7 @@ kubectl -n kagent get factoryruns | grep -vE 'Done|Cancelled'              # in 
 | A run touches another repo | Each repo has its own token, narrowed to that repo, valid 1 hour, refreshed by the operator |
 | The agent changes CI or merges its own work | The App has no Workflows permission; the `main` ruleset requires a human approval and blocks force pushes |
 | Prompt injection through the issue | Only collaborators can add the `factory` label. The agent sees only the title and body as they were at pickup, never comments. Its work still needs green checks and a human approval |
-| The operator reads kagent's Secrets | Its Role allows create, update and delete on Secrets in `kagent`, but not get or list. It can read only its own App key Secret in `factory-system` |
+| The operator reads kagent's Secrets | Its Role allows create, update and delete on Secrets in `kagent`, but not get or list. Its App key reaches it only as a file mounted into its pod; it can't read any Secret through the API |
 | The operator overwrites kagent's resources | A ValidatingAdmissionPolicy allows its service account to write Secrets, Agents and EgressPolicies in `kagent` only when they're named `factory-*` |
 
 ## Costs
@@ -358,4 +417,5 @@ with a spend limit and alerts.
    ```
 4. **Delete the Secrets** you created, and the GitHub App.
 
-Branches, pull requests and comments in GitHub stay.
+To remove everything at once, delete the cluster: `make kind-down`. Then
+delete the GitHub App. Branches, pull requests and comments in GitHub stay.

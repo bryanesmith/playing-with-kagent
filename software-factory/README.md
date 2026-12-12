@@ -7,6 +7,19 @@ and a Kubernetes operator.
 - [Admin guide](docs/admin-guide.md): architecture, installation and
   operations.
 
+## Status
+The guides describe the full design. What works so far:
+
+| Feature | Works |
+|---|---|
+| Install on a local kind cluster, built from source | ✅ |
+| FactoryRepo and FactoryRun CRDs, with validation | ✅ |
+| GitHub App authentication, one token per repo | ✅ (not yet used by the controllers) |
+| Repo setup checks (`Ready` condition) | Not yet |
+| Polling labeled issues, creating and cancelling FactoryRuns | Not yet |
+| Agent runs (kagent resources, egress, `factory-anthropic`) | Not yet |
+| Pull requests, CI, retries, comments, auto-merge | Not yet |
+
 ## Develop
 | Command | Does |
 |---|---|
@@ -25,3 +38,15 @@ and a Kubernetes operator.
 | `GITHUB_APP_ID=… GITHUB_APP_KEY=path/to/key.pem make run` | Runs the operator from your machine instead of in the cluster |
 | `make undeploy` | Uninstalls the chart; keeps the CRDs and their objects |
 | `make kind-down` | Deletes the cluster |
+
+**Main Go dependencies:**
+
+| Module | Does |
+|---|---|
+| `sigs.k8s.io/controller-runtime` | The operator framework: manager, controllers, cache, leader election. Scaffolded by kubebuilder |
+| `github.com/google/go-github` | Typed client for the GitHub REST API |
+| `github.com/bradleyfalzon/ghinstallation` | GitHub App auth for go-github: signs the App's JWT, mints installation tokens (one per repo, limited to it) and refreshes them before they expire |
+| `github.com/onsi/ginkgo`, `github.com/onsi/gomega` | Test framework for the envtest controller tests |
+
+All GitHub calls go through `internal/githubapp`, so the controllers never
+see go-github types.
