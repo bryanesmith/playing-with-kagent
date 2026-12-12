@@ -47,6 +47,8 @@ linters:
     modernize:
       disable:
         - omitzero
+        # Kubernetes code names ObjectMeta in literals; keep that convention.
+        - embedlit
   exclusions:
     generated: lax
     rules:

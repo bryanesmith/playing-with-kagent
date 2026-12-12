@@ -14,6 +14,9 @@ resources:
 # How often each FactoryRepo checks its setup and polls for labeled issues.
 pollInterval: 60s
 
+# How long an agent attempt may take before it counts as failed.
+attemptTimeout: 30m
+
 githubApp:
   # The GitHub App's ID (required).
   id: ""

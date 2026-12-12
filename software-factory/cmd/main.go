@@ -24,6 +24,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
 	factoryv1alpha1 "github.com/bryanesmith/playing-with-kagent/software-factory/api/v1alpha1"
+	"github.com/bryanesmith/playing-with-kagent/software-factory/internal/agent"
 	"github.com/bryanesmith/playing-with-kagent/software-factory/internal/controller"
 	"github.com/bryanesmith/playing-with-kagent/software-factory/internal/githubapp"
 	// +kubebuilder:scaffold:imports
@@ -58,12 +59,18 @@ func main() {
 	var githubAppID int64
 	var githubAppKeyPath string
 	var pollInterval time.Duration
+	var kagentURL string
+	var attemptTimeout time.Duration
 	var tlsOpts []func(*tls.Config)
 	flag.Int64Var(&githubAppID, "github-app-id", 0, "The GitHub App's ID.")
 	flag.StringVar(&githubAppKeyPath, "github-app-key", "/etc/factory/github-app/private-key.pem",
 		"Path to the GitHub App's private key (PEM).")
 	flag.DurationVar(&pollInterval, "poll-interval", time.Minute,
 		"How often each FactoryRepo checks its setup and polls for labeled issues.")
+	flag.StringVar(&kagentURL, "kagent-url", "http://kagent-controller.kagent.svc:8083",
+		"kagent's controller API (sessions and A2A).")
+	flag.DurationVar(&attemptTimeout, "attempt-timeout", 30*time.Minute,
+		"How long an attempt may take before it counts as failed.")
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
 		"Use :8443 for HTTPS or :8080 for HTTP, or leave as 0 to disable the metrics service.")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "The address the probe endpoint binds to.")
@@ -206,9 +213,19 @@ func main() {
 		setupLog.Error(err, "Failed to create controller", "controller", "factoryrepo")
 		os.Exit(1)
 	}
+	agents, err := agent.NewKagent(kagentURL, "factory-operator")
+	if err != nil {
+		setupLog.Error(err, "Failed to create the kagent client")
+		os.Exit(1)
+	}
 	if err := (&controller.FactoryRunReconciler{
-		Client: mgr.GetClient(),
-		Scheme: mgr.GetScheme(),
+		Client:         mgr.GetClient(),
+		Scheme:         mgr.GetScheme(),
+		Recorder:       mgr.GetEventRecorder("factory-operator"),
+		APIReader:      mgr.GetAPIReader(),
+		GitHub:         gitHub,
+		Agents:         agents,
+		AttemptTimeout: attemptTimeout,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "factoryrun")
 		os.Exit(1)

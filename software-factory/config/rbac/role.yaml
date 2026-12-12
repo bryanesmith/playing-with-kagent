@@ -16,6 +16,15 @@ rules:
   - api.kagent.dev
   resources:
   - agents
+  verbs:
+  - create
+  - get
+  - list
+  - patch
+  - watch
+- apiGroups:
+  - api.kagent.dev
+  resources:
   - egresspolicies
   verbs:
   - create
@@ -51,4 +60,5 @@ rules:
   - create
   - get
   - list
+  - update
   - watch

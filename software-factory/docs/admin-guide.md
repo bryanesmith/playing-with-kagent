@@ -144,11 +144,10 @@ commands from `software-factory/` in a clone of this repo. Steps marked
    kubectl -n kagent get modelconfig factory-model
    ```
 
-**Upgrade:** pull the new source, then apply the CRDs first (Helm installs
-them but never upgrades them) and redeploy:
+**Upgrade:** pull the new source and redeploy. `make deploy` applies the
+CRDs first, because Helm installs them but never upgrades them:
 ```bash
 git pull
-make install
 GITHUB_APP_ID=<app-id> make deploy
 ```
 
@@ -226,20 +225,30 @@ spec:
 status:
   phase: AwaitingCI
   attempt: 1                   # up to maxAttempts
+  attemptStartTime: "2026-12-10T15:01:00Z"   # times out after attemptTimeout
   sessionID: 8bd650a8-…        # kagent session, for troubleshooting
+  taskID: 1f0c42e7-…           # A2A task of the attempt's message
   branch: factory/42
   pullRequest: 57
-  conditions: []
+  conditions:
+    - type: AgentDone          # the agent reported "done"; message = PR title
+      status: "True"
+      reason: Done
+      message: Add a --version flag
 ```
+
+A run's kagent session is deleted when the run ends (`Done` or `Cancelled`)
+or is deleted; a finalizer makes sure of it. `NeedsHuman` runs keep their
+session, so the agent remembers its work when it continues.
 
 | Phase | Means |
 |---|---|
 | `Pending` | Waiting for a free slot: fewer than `maxConcurrentRuns` runs in `Coding` or `AwaitingCI` |
-| `Coding` | The agent is working on an attempt |
+| `Coding` | The agent is working on an attempt. Starts only when the repo is `Ready`, its Agent is Ready, and a slot is free; the oldest `Pending` runs go first |
 | `AwaitingCI` | The PR is open; waiting for required checks |
 | `InReview` | Checks passed; waiting for a human approval and merge |
 | `Done` | The PR merged |
-| `NeedsHuman` | The condition says why: `Blocked` (the agent asked a question) or `GaveUp` (`maxAttempts` failed attempts) |
+| `NeedsHuman` | The `NeedsHuman` condition says why: `Blocked` (the agent asked a question; the message has it) or `GaveUp` (`maxAttempts` failed attempts; the message has the last failure) |
 | `Cancelled` | The `Cancelled` condition says why: `NotLabeled` (the issue was closed or lost the label, before `InReview`) or the PR was closed without merging. Labeling the issue again restarts a `NotLabeled` run as `Pending` |
 
 `spec` can't be changed after creation; `spec.repo` of a FactoryRepo can't
@@ -252,9 +261,15 @@ run's kagent session:
 ```
 Repo: https://github.com/owner/my-app (base branch: main)
 Branch: factory/42
+Git author: my-factory[bot] <12345+my-factory[bot]@users.noreply.github.com>
+
 Issue #42: Add a --version flag
-<issue body, as it was when the factory picked it up>
+
+<issue body, as it was when the attempt started>
 ```
+
+Commits are authored by the App's bot user, so GitHub shows them as the
+App's.
 
 The AgentTemplate's system prompt holds the fixed rules: clone, read the
 repo's `CLAUDE.md`, make the change, commit, push the branch, don't touch
@@ -377,7 +392,7 @@ or `describe`):
 | Look at | How |
 |---|---|
 | Phase, attempt, last error | `kubectl -n kagent describe factoryrun my-app-42` |
-| What the agent did | `kagent agent session get <sessionID>`, or the kagent dashboard |
+| What the agent did | `kagent agent session get <sessionID> --user-id factory-operator`, or the kagent dashboard. The operator's sessions belong to the user `factory-operator` |
 | Why CI failed | The pull request's Checks tab |
 | What the operator did | Operator logs, filtered by the run name |
 

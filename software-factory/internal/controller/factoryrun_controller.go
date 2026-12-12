@@ -2,42 +2,316 @@ package controller
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
 
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	factoryv1alpha1 "github.com/bryanesmith/playing-with-kagent/software-factory/api/v1alpha1"
+	"github.com/bryanesmith/playing-with-kagent/software-factory/internal/agent"
+	"github.com/bryanesmith/playing-with-kagent/software-factory/internal/githubapp"
 )
 
-// FactoryRunReconciler reconciles a FactoryRun object
+// SessionFinalizer keeps a run until its kagent session is deleted.
+const SessionFinalizer = "factory.bryanesmith.github.io/session"
+
+// How often the controller checks on a run.
+const (
+	waitForSlot  = 30 * time.Second // Pending: a slot, the repo or its Agent
+	waitForAgent = 20 * time.Second // Coding: the agent's reply
+	waitToSend   = 10 * time.Second // Coding: the session's sandbox is starting
+)
+
+// FactoryRunReconciler moves each run through its phases: it starts an
+// attempt when the repo has a free slot, sends the issue to the repo's
+// Agent, and records the agent's result.
 type FactoryRunReconciler struct {
 	client.Client
-	Scheme *runtime.Scheme
+	Scheme   *runtime.Scheme
+	Recorder events.EventRecorder
+	// APIReader reads directly from the API server. Slots are counted with
+	// it, so two runs can't both see the same free slot in a stale cache.
+	APIReader      client.Reader
+	GitHub         githubapp.Client
+	Agents         agent.Client
+	AttemptTimeout time.Duration
 }
 
-// +kubebuilder:rbac:groups=factory.bryanesmith.github.io,resources=factoryruns,verbs=get;list;watch,namespace=kagent
+// +kubebuilder:rbac:groups=factory.bryanesmith.github.io,resources=factoryruns,verbs=get;list;watch;update,namespace=kagent
+// +kubebuilder:rbac:groups=factory.bryanesmith.github.io,resources=factoryruns/status,verbs=update,namespace=kagent
+// +kubebuilder:rbac:groups=factory.bryanesmith.github.io,resources=factoryrepos,verbs=get;list;watch,namespace=kagent
+// +kubebuilder:rbac:groups=api.kagent.dev,resources=agents,verbs=get;list;watch,namespace=kagent
+// +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch,namespace=kagent
 
-// Reconcile is part of the main kubernetes reconciliation loop which aims to
-// move the current state of the cluster closer to the desired state.
-// TODO(user): Modify the Reconcile function to compare the state specified by
-// the FactoryRun object against the actual cluster state, and then
-// perform operations to make the cluster state reflect the state specified by
-// the user.
-//
-// For more details, check Reconcile and its Result here:
-// - https://pkg.go.dev/sigs.k8s.io/controller-runtime@v0.25.0/pkg/reconcile
+// Reconcile acts on the run's phase. Each call does one step and saves it,
+// so a crash or restart picks up where it left off.
 func (r *FactoryRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
-	_ = logf.FromContext(ctx)
+	var run factoryv1alpha1.FactoryRun
+	if err := r.Get(ctx, req.NamespacedName, &run); err != nil {
+		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+	if !run.DeletionTimestamp.IsZero() {
+		return ctrl.Result{}, r.endSession(ctx, &run)
+	}
 
-	// TODO(user): your logic here
-
+	switch run.Status.Phase {
+	case factoryv1alpha1.PhasePending:
+		return r.start(ctx, &run)
+	case factoryv1alpha1.PhaseCoding:
+		return r.code(ctx, &run)
+	case factoryv1alpha1.PhaseDone, factoryv1alpha1.PhaseCancelled:
+		return ctrl.Result{}, r.endSession(ctx, &run)
+	}
 	return ctrl.Result{}, nil
 }
 
-// SetupWithManager sets up the controller with the Manager.
+// start moves a Pending run to Coding once its repo and Agent are ready and
+// the repo has a free slot. The oldest Pending runs go first.
+func (r *FactoryRunReconciler) start(ctx context.Context, run *factoryv1alpha1.FactoryRun) (ctrl.Result, error) {
+	var repo factoryv1alpha1.FactoryRepo
+	if err := r.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: run.Spec.RepoRef}, &repo); err != nil {
+		return ctrl.Result{}, client.IgnoreNotFound(err) // deleted: the run goes with it
+	}
+	if !meta.IsStatusConditionTrue(repo.Status.Conditions, factoryv1alpha1.ConditionReady) {
+		return ctrl.Result{RequeueAfter: waitForSlot}, nil
+	}
+	ready, err := r.agentReady(ctx, run.Namespace, agentName(repo.Name))
+	if err != nil || !ready {
+		return ctrl.Result{RequeueAfter: waitForSlot}, err
+	}
+	free, err := r.slotFree(ctx, run, repo.Spec.MaxConcurrentRuns)
+	if err != nil || !free {
+		return ctrl.Result{RequeueAfter: waitForSlot}, err
+	}
+
+	if controllerutil.AddFinalizer(run, SessionFinalizer) {
+		if err := r.Update(ctx, run); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+	now := metav1.Now()
+	run.Status = factoryv1alpha1.FactoryRunStatus{
+		Phase:            factoryv1alpha1.PhaseCoding,
+		Attempt:          1,
+		Branch:           fmt.Sprintf("factory/%d", run.Spec.Issue),
+		AttemptStartTime: &now,
+	}
+	if err := r.Status().Update(ctx, run); err != nil {
+		return ctrl.Result{}, err
+	}
+	logf.FromContext(ctx).Info("Started attempt", "attempt", 1, "branch", run.Status.Branch)
+	r.Recorder.Eventf(run, nil, corev1.EventTypeNormal, "Started", "StartAttempt",
+		"Attempt 1 started on branch %s", run.Status.Branch)
+	return ctrl.Result{}, nil
+}
+
+// agentReady reports whether the repo's kagent Agent has its Ready condition.
+func (r *FactoryRunReconciler) agentReady(ctx context.Context, namespace, name string) (bool, error) {
+	a := &unstructured.Unstructured{}
+	a.SetAPIVersion(kagentAPIVersion)
+	a.SetKind("Agent")
+	if err := r.Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, a); err != nil {
+		return false, client.IgnoreNotFound(err)
+	}
+	conds, _, _ := unstructured.NestedSlice(a.Object, "status", "conditions")
+	for _, c := range conds {
+		if m, ok := c.(map[string]any); ok && m["type"] == "Ready" {
+			return m["status"] == string(metav1.ConditionTrue), nil
+		}
+	}
+	return false, nil
+}
+
+// slotFree reports whether run is among the oldest Pending runs that fit in
+// the repo's free slots.
+func (r *FactoryRunReconciler) slotFree(ctx context.Context, run *factoryv1alpha1.FactoryRun, maxRuns int32) (bool, error) {
+	var runs factoryv1alpha1.FactoryRunList
+	if err := r.APIReader.List(ctx, &runs, client.InNamespace(run.Namespace),
+		client.MatchingLabels{RepoLabel: run.Spec.RepoRef}); err != nil {
+		return false, fmt.Errorf("list runs: %w", err)
+	}
+	var active int32
+	var pending []factoryv1alpha1.FactoryRun
+	for _, other := range runs.Items {
+		switch {
+		case holdsSlot(other.Status.Phase):
+			active++
+		case other.Status.Phase == factoryv1alpha1.PhasePending:
+			pending = append(pending, other)
+		}
+	}
+	slices.SortFunc(pending, func(a, b factoryv1alpha1.FactoryRun) int {
+		if c := a.CreationTimestamp.Compare(b.CreationTimestamp.Time); c != 0 {
+			return c
+		}
+		return strings.Compare(a.Name, b.Name)
+	})
+	place := slices.IndexFunc(pending, func(p factoryv1alpha1.FactoryRun) bool { return p.Name == run.Name })
+	return place >= 0 && place < int(maxRuns-active), nil
+}
+
+// code runs one attempt, one step per call: create the session, send the
+// issue, then wait for the agent's reply and record its result.
+func (r *FactoryRunReconciler) code(ctx context.Context, run *factoryv1alpha1.FactoryRun) (ctrl.Result, error) {
+	log := logf.FromContext(ctx)
+	if meta.IsStatusConditionTrue(run.Status.Conditions, factoryv1alpha1.ConditionAgentDone) {
+		return ctrl.Result{}, nil // waiting for the pull request (phase 3)
+	}
+	if started := run.Status.AttemptStartTime; started != nil && time.Since(started.Time) > r.AttemptTimeout {
+		return ctrl.Result{}, r.giveUp(ctx, run, "The attempt timed out after %s", r.AttemptTimeout)
+	}
+
+	switch {
+	case run.Status.SessionID == "":
+		// The request ID makes a retry return the same session.
+		requestID := fmt.Sprintf("%s-%d", run.UID, run.Status.Attempt)
+		agentKey := types.NamespacedName{Namespace: run.Namespace, Name: agentName(run.Spec.RepoRef)}
+		id, err := r.Agents.CreateSession(ctx, agentKey, requestID)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		run.Status.SessionID = id
+		log.Info("Created session", "session", id)
+		return ctrl.Result{}, r.Status().Update(ctx, run)
+
+	case run.Status.TaskID == "":
+		msg, err := r.message(ctx, run)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		id, err := r.Agents.Send(ctx, run.Status.SessionID, msg)
+		if err != nil {
+			// Usual while the session's sandbox starts; retry until the timeout.
+			log.Info("Couldn't send the issue yet; retrying", "error", err.Error())
+			return ctrl.Result{RequeueAfter: waitToSend}, nil
+		}
+		run.Status.TaskID = id
+		log.Info("Sent the issue to the agent", "task", id)
+		if err := r.Status().Update(ctx, run); err != nil {
+			return ctrl.Result{}, err
+		}
+		if run.Status.TaskID == "" { // dropped by an old CRD: stop, or every retry sends again
+			return ctrl.Result{}, r.giveUp(ctx, run, "status.taskID wasn't saved; update the CRDs (make install)")
+		}
+		return ctrl.Result{RequeueAfter: waitForAgent}, nil
+	}
+
+	task, err := r.Agents.Task(ctx, run.Status.SessionID, run.Status.TaskID)
+	switch {
+	case err != nil:
+		return ctrl.Result{}, err
+	case task.Ended:
+		return ctrl.Result{}, r.giveUp(ctx, run, "The agent's task ended in state %s", task.State)
+	case !task.Done:
+		return ctrl.Result{RequeueAfter: waitForAgent}, nil
+	}
+
+	result, err := agent.ParseResult(task.Reply)
+	switch {
+	case err != nil:
+		return ctrl.Result{}, r.giveUp(ctx, run, "%v", err)
+	case result.Status == agent.StatusBlocked:
+		return ctrl.Result{}, r.needsHuman(ctx, run, factoryv1alpha1.ReasonBlocked, result.Question)
+	}
+	meta.SetStatusCondition(&run.Status.Conditions, metav1.Condition{
+		Type: factoryv1alpha1.ConditionAgentDone, Status: metav1.ConditionTrue,
+		Reason: factoryv1alpha1.ReasonDone, Message: result.Title,
+	})
+	if err := r.Status().Update(ctx, run); err != nil {
+		return ctrl.Result{}, err
+	}
+	log.Info("Agent done", "title", result.Title)
+	r.Recorder.Eventf(run, nil, corev1.EventTypeNormal, factoryv1alpha1.ReasonDone, "Code",
+		"The agent pushed %s: %s", run.Status.Branch, result.Title)
+	return ctrl.Result{}, nil
+}
+
+// message is what the agent gets for an attempt. The system prompt holds
+// the fixed rules; this holds the task.
+func (r *FactoryRunReconciler) message(ctx context.Context, run *factoryv1alpha1.FactoryRun) (string, error) {
+	var repo factoryv1alpha1.FactoryRepo
+	if err := r.Get(ctx, types.NamespacedName{Namespace: run.Namespace, Name: run.Spec.RepoRef}, &repo); err != nil {
+		return "", err
+	}
+	issue, err := r.GitHub.Issue(ctx, repo.Spec.Repo, int(run.Spec.Issue))
+	if err != nil {
+		return "", err
+	}
+	bot, err := r.GitHub.Bot(ctx, repo.Spec.Repo)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("Repo: https://github.com/%s (base branch: %s)\nBranch: %s\nGit author: %s <%s>\n\nIssue #%d: %s\n\n%s\n",
+		repo.Spec.Repo, repo.Spec.BaseBranch, run.Status.Branch, bot.Name, bot.Email,
+		issue.Number, issue.Title, issue.Body), nil
+}
+
+// giveUp moves the run to NeedsHuman because the attempt failed. Phase 3
+// retries before giving up.
+func (r *FactoryRunReconciler) giveUp(ctx context.Context, run *factoryv1alpha1.FactoryRun, format string, args ...any) error {
+	return r.needsHuman(ctx, run, factoryv1alpha1.ReasonGaveUp, fmt.Sprintf(format, args...))
+}
+
+func (r *FactoryRunReconciler) needsHuman(ctx context.Context, run *factoryv1alpha1.FactoryRun, reason, message string) error {
+	run.Status.Phase = factoryv1alpha1.PhaseNeedsHuman
+	meta.SetStatusCondition(&run.Status.Conditions, metav1.Condition{
+		Type: factoryv1alpha1.ConditionNeedsHuman, Status: metav1.ConditionTrue, Reason: reason, Message: message,
+	})
+	if err := r.Status().Update(ctx, run); err != nil {
+		return err
+	}
+	logf.FromContext(ctx).Info("Needs a human", "reason", reason, "message", message)
+	r.Recorder.Eventf(run, nil, corev1.EventTypeWarning, reason, "NeedsHuman", "%s", message)
+	return nil
+}
+
+// endSession deletes a finished or deleted run's kagent session, then lets
+// the run go.
+func (r *FactoryRunReconciler) endSession(ctx context.Context, run *factoryv1alpha1.FactoryRun) error {
+	if id := run.Status.SessionID; id != "" {
+		if err := r.Agents.DeleteSession(ctx, id); err != nil {
+			return err
+		}
+		logf.FromContext(ctx).Info("Deleted session", "session", id)
+		if run.DeletionTimestamp.IsZero() {
+			run.Status.SessionID, run.Status.TaskID = "", ""
+			if err := r.Status().Update(ctx, run); err != nil {
+				return err
+			}
+		}
+	}
+	if controllerutil.RemoveFinalizer(run, SessionFinalizer) {
+		if err := r.Update(ctx, run); err != nil && !apierrors.IsNotFound(err) {
+			return err
+		}
+	}
+	return nil
+}
+
+// errNotSetUp is returned when the controller is missing a dependency.
+var errNotSetUp = errors.New("FactoryRunReconciler: GitHub and Agents are required")
+
+// SetupWithManager sets up the controller with the Manager. It reacts to
+// every change to a run, including status changes by the FactoryRepo
+// controller (new runs, cancels).
 func (r *FactoryRunReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	if r.GitHub == nil || r.Agents == nil {
+		return errNotSetUp
+	}
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&factoryv1alpha1.FactoryRun{}).
 		Named("factoryrun").

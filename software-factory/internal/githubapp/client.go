@@ -45,6 +45,17 @@ type Client interface {
 	// GitToken mints a token for the agent's git clone and push: this repo
 	// only, Contents write only, valid for 1 hour.
 	GitToken(ctx context.Context, repo string) (Token, error)
+	// Issue returns one issue.
+	Issue(ctx context.Context, repo string, number int) (Issue, error)
+	// Bot returns the App's bot user, for commit authorship.
+	Bot(ctx context.Context, repo string) (Bot, error)
+}
+
+// Bot is the App's bot user: "<slug>[bot]" with its noreply email, so
+// commits are attributed to the App.
+type Bot struct {
+	Name  string
+	Email string
 }
 
 // Token is an installation token and when it expires.
@@ -81,6 +92,7 @@ type App struct {
 
 	mu    sync.Mutex
 	repos map[string]*github.Client // authenticated with each repo's token
+	bot   *Bot                      // cached; it never changes
 }
 
 var _ Client = (*App)(nil)
@@ -198,6 +210,49 @@ func (a *App) GitToken(ctx context.Context, repo string) (Token, error) {
 		return Token{}, fmt.Errorf("mint git token for %s: %w", repo, err)
 	}
 	return Token{Value: t.GetToken(), ExpiresAt: t.GetExpiresAt().Time}, nil
+}
+
+// Issue implements Client.
+func (a *App) Issue(ctx context.Context, repo string, number int) (Issue, error) {
+	c, owner, name, err := a.repoClient(ctx, repo)
+	if err != nil {
+		return Issue{}, err
+	}
+	is, _, err := c.Issues.Get(ctx, owner, name, number)
+	if err != nil {
+		return Issue{}, fmt.Errorf("get issue %s#%d: %w", repo, number, a.forget(repo, err))
+	}
+	return Issue{Number: is.GetNumber(), Title: is.GetTitle(), Body: is.GetBody()}, nil
+}
+
+// Bot implements Client. The App's slug comes from GET /app (JWT); the bot
+// user's ID, needed for the noreply email, from GET /users (repo token).
+func (a *App) Bot(ctx context.Context, repo string) (Bot, error) {
+	a.mu.Lock()
+	cached := a.bot
+	a.mu.Unlock()
+	if cached != nil {
+		return *cached, nil
+	}
+
+	app, _, err := a.apps.Apps.Get(ctx, "")
+	if err != nil {
+		return Bot{}, fmt.Errorf("get app: %w", err)
+	}
+	c, _, _, err := a.repoClient(ctx, repo)
+	if err != nil {
+		return Bot{}, err
+	}
+	login := app.GetSlug() + "[bot]"
+	user, _, err := c.Users.Get(ctx, login)
+	if err != nil {
+		return Bot{}, fmt.Errorf("get user %s: %w", login, a.forget(repo, err))
+	}
+	bot := Bot{Name: login, Email: fmt.Sprintf("%d+%s@users.noreply.github.com", user.GetID(), login)}
+	a.mu.Lock()
+	a.bot = &bot
+	a.mu.Unlock()
+	return bot, nil
 }
 
 // forget drops a repo's cached client when its token can't be minted, e.g.

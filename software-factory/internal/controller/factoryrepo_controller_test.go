@@ -83,6 +83,14 @@ func (f *fakeGitHub) GitToken(context.Context, string) (githubapp.Token, error) 
 	return githubapp.Token{Value: fmt.Sprintf("ghs_%d", f.gitTokens), ExpiresAt: time.Now().Add(ttl)}, nil
 }
 
+func (f *fakeGitHub) Issue(_ context.Context, _ string, number int) (githubapp.Issue, error) {
+	return githubapp.Issue{Number: number, Title: "Add a flag", Body: "Details"}, f.err
+}
+
+func (f *fakeGitHub) Bot(context.Context, string) (githubapp.Bot, error) {
+	return githubapp.Bot{Name: "factory[bot]", Email: "1+factory[bot]@users.noreply.github.com"}, f.err
+}
+
 func (f *fakeGitHub) ListLabeledIssues(_ context.Context, _, _, etag string) ([]githubapp.Issue, string, error) {
 	f.sentETags = append(f.sentETags, etag)
 	if f.err != nil || f.listErr != nil {

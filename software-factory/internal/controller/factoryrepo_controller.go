@@ -20,6 +20,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
@@ -355,11 +356,21 @@ func notReadyFromError(err error) metav1.Condition {
 	return notReady(factoryv1alpha1.ReasonGitHubUnavailable, "%v", err)
 }
 
-// SetupWithManager sets up the controller with the Manager. Status updates
-// don't trigger a reconcile; spec changes and the PollInterval timer do.
+// SetupWithManager sets up the controller with the Manager. A reconcile
+// runs on spec changes, on the PollInterval timer, and when one of the
+// repo's runs changes phase (to keep activeRuns current). Status-only
+// changes to the FactoryRepo itself don't trigger one.
 func (r *FactoryRepoReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	phaseChanged := predicate.Funcs{
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			oldRun, okOld := e.ObjectOld.(*factoryv1alpha1.FactoryRun)
+			newRun, okNew := e.ObjectNew.(*factoryv1alpha1.FactoryRun)
+			return okOld && okNew && oldRun.Status.Phase != newRun.Status.Phase
+		},
+	}
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&factoryv1alpha1.FactoryRepo{}, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
+		Owns(&factoryv1alpha1.FactoryRun{}, builder.WithPredicates(phaseChanged)).
 		Named("factoryrepo").
 		Complete(r)
 }

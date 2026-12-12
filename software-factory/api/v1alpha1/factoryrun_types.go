@@ -48,6 +48,20 @@ const ConditionCancelled = "Cancelled"
 // again restarts the run.
 const ReasonNotLabeled = "NotLabeled"
 
+// ConditionAgentDone is True when the agent finished an attempt and reported
+// "done"; the message is the pull request title.
+const ConditionAgentDone = "AgentDone"
+
+// ConditionNeedsHuman is True in phase NeedsHuman; its reason says why.
+const ConditionNeedsHuman = "NeedsHuman"
+
+// Reasons for the AgentDone and NeedsHuman conditions.
+const (
+	ReasonDone    = "Done"
+	ReasonBlocked = "Blocked" // the agent asked a question (the message)
+	ReasonGaveUp  = "GaveUp"  // the attempt failed (the message says how)
+)
+
 // FactoryRunStatus is the observed state of a FactoryRun.
 type FactoryRunStatus struct {
 	// phase is where the run is in its lifecycle.
@@ -62,6 +76,15 @@ type FactoryRunStatus struct {
 	// sessionID is the kagent session, for troubleshooting.
 	// +optional
 	SessionID string `json:"sessionID,omitempty"`
+
+	// taskID is the A2A task of the current attempt's message.
+	// +optional
+	TaskID string `json:"taskID,omitempty"`
+
+	// attemptStartTime is when the current attempt started; it times out
+	// after attemptTimeout.
+	// +optional
+	AttemptStartTime *metav1.Time `json:"attemptStartTime,omitempty"`
 
 	// branch is the branch the agent pushes to, e.g. factory/42.
 	// +optional

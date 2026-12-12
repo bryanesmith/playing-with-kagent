@@ -89,6 +89,12 @@ spec:
                 format: int32
                 minimum: 0
                 type: integer
+              attemptStartTime:
+                description: |-
+                  attemptStartTime is when the current attempt started; it times out
+                  after attemptTimeout.
+                format: date-time
+                type: string
               branch:
                 description: branch is the branch the agent pushes to, e.g. factory/42.
                 type: string
@@ -169,6 +175,9 @@ spec:
                 type: integer
               sessionID:
                 description: sessionID is the kagent session, for troubleshooting.
+                type: string
+              taskID:
+                description: taskID is the A2A task of the current attempt's message.
                 type: string
             type: object
         required:

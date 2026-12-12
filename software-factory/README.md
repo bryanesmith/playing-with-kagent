@@ -20,7 +20,7 @@ The guides describe the full design. What works so far:
 | Creating `Pending` FactoryRuns, counting `activeRuns` | ✅ |
 | Cancelling and restarting FactoryRuns on label changes | ✅ |
 | Per-repo kagent resources: git token Secret, EgressPolicy, Agent; shared ModelConfig and AgentTemplate; admission policy | ✅ |
-| Agent runs (sessions, results) | Not yet |
+| Agent runs: slots, sessions, the agent pushes `factory/<n>`, `done`/`blocked` results, timeouts, session cleanup | ✅ |
 | Pull requests, CI, retries, comments, auto-merge | Not yet |
 
 ## Develop

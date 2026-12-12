@@ -52,6 +52,8 @@ func (f *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		respond(w, `{"id": %d}`, testInstall)
+	case r.URL.Path == "/app":
+		respond(w, `{"slug": "my-factory"}`)
 	case r.URL.Path == fmt.Sprintf("/app/installations/%d/access_tokens", testInstall):
 		if f.tokenFails {
 			http.Error(w, `{"message":"Not Found"}`, http.StatusNotFound)
@@ -82,6 +84,10 @@ func (f *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		respond(w, `[]`)
 	case r.URL.Path == repoPath+"/labels/"+labelFactory:
 		respond(w, `{"name": "factory"}`)
+	case r.URL.Path == "/users/my-factory[bot]":
+		respond(w, `{"id": 12345, "login": "my-factory[bot]"}`)
+	case r.URL.Path == repoPath+"/issues/7":
+		respond(w, `{"number": 7, "title": "Add a flag", "body": "Details"}`)
 	case r.URL.Path == repoPath+"/issues":
 		f.serveIssues(w, r)
 	default:
@@ -256,6 +262,28 @@ func TestGitToken(t *testing.T) {
 	app, _ = newTestAppWith(t, &fakeGitHub{t: t, installed: true, tokenFails: true})
 	if _, err := app.GitToken(ctx, testRepo); !errors.Is(err, ErrAuth) {
 		t.Errorf("no token: want ErrAuth, got %v", err)
+	}
+}
+
+func TestIssueAndBot(t *testing.T) {
+	ctx := context.Background()
+	app, _ := newTestApp(t, true)
+
+	is, err := app.Issue(ctx, testRepo, 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if is != (Issue{Number: 7, Title: "Add a flag", Body: "Details"}) {
+		t.Errorf("Issue = %+v", is)
+	}
+
+	bot, err := app.Bot(ctx, testRepo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := Bot{Name: "my-factory[bot]", Email: "12345+my-factory[bot]@users.noreply.github.com"}
+	if bot != want {
+		t.Errorf("Bot = %+v, want %+v", bot, want)
 	}
 }
 

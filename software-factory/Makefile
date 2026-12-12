@@ -118,7 +118,7 @@ cluster: ## Fail unless the kind cluster's kubeconfig exists.
 	@test -f "$(KUBECONFIG)" || { echo "No cluster: $(KUBECONFIG) is missing. Run make kind-up first."; exit 1; }
 
 .PHONY: deploy
-deploy: chart cluster image ## Build the image, then install or upgrade the chart in the kind cluster. Needs GITHUB_APP_ID.
+deploy: install image ## Update the CRDs, build the image, then install or upgrade the chart in the kind cluster. Needs GITHUB_APP_ID.
 	@[ -n "$(GITHUB_APP_ID)" ] || { echo "Set GITHUB_APP_ID"; exit 1; }
 	helm upgrade --install factory $(CHART) -n factory-system --create-namespace \
 		--set image.tag=dev --set githubApp.id=$(GITHUB_APP_ID) --set model=$(MODEL)
@@ -168,7 +168,7 @@ ENVTEST_K8S_VERSION ?= $(shell v='$(call gomodver,k8s.io/api)'; \
   [ -n "$$v" ] || { echo "Set ENVTEST_K8S_VERSION manually (k8s.io/api replace has no tag)" >&2; exit 1; }; \
   printf '%s\n' "$$v" | sed -E 's/^v?[0-9]+\.([0-9]+).*/1.\1/')
 
-GOLANGCI_LINT_VERSION ?= v2.13.1
+GOLANGCI_LINT_VERSION ?= v2.16.0
 .PHONY: controller-gen
 controller-gen: $(CONTROLLER_GEN) ## Download controller-gen locally if necessary.
 $(CONTROLLER_GEN): $(LOCALBIN)

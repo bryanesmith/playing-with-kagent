@@ -2,67 +2,282 @@ package controller
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
-	"k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/events"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-
 	factoryv1alpha1 "github.com/bryanesmith/playing-with-kagent/software-factory/api/v1alpha1"
+	"github.com/bryanesmith/playing-with-kagent/software-factory/internal/agent"
 )
 
+// fakeAgents is an agent.Client with one session at most.
+type fakeAgents struct {
+	sendErr  error
+	task     agent.Task
+	sessions int      // sessions created
+	sent     []string // messages sent
+	deleted  []string // sessions deleted
+}
+
+var _ agent.Client = (*fakeAgents)(nil)
+
+func (f *fakeAgents) CreateSession(context.Context, types.NamespacedName, string) (string, error) {
+	f.sessions++
+	return fmt.Sprintf("session-%d", f.sessions), nil
+}
+
+func (f *fakeAgents) Send(_ context.Context, _, text string) (string, error) {
+	if f.sendErr != nil {
+		return "", f.sendErr
+	}
+	f.sent = append(f.sent, text)
+	return "task-1", nil
+}
+
+func (f *fakeAgents) Task(context.Context, string, string) (agent.Task, error) { return f.task, nil }
+
+func (f *fakeAgents) DeleteSession(_ context.Context, id string) error {
+	f.deleted = append(f.deleted, id)
+	return nil
+}
+
+func doneTask(reply string) agent.Task {
+	return agent.Task{State: "TASK_STATE_COMPLETED", Done: true, Reply: reply}
+}
+
 var _ = Describe("FactoryRun Controller", func() {
-	Context("When reconciling a resource", func() {
-		const (
-			resourceName      = "test-resource"
-			resourceNamespace = "default"
-		)
+	const namespace = "default"
+	var (
+		repoName string
+		agents   *fakeAgents
+		r        *FactoryRunReconciler
+	)
 
-		ctx := context.Background()
-
-		typeNamespacedName := types.NamespacedName{
-			Name:      resourceName,
-			Namespace: resourceNamespace,
+	runKey := func(issue int32) types.NamespacedName {
+		return types.NamespacedName{Namespace: namespace, Name: fmt.Sprintf("%s-%d", repoName, issue)}
+	}
+	getRun := func(issue int32) *factoryv1alpha1.FactoryRun {
+		run := &factoryv1alpha1.FactoryRun{}
+		Expect(k8sClient.Get(ctx, runKey(issue), run)).To(Succeed())
+		return run
+	}
+	reconcileRun := func(issue int32) reconcile.Result {
+		res, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: runKey(issue)})
+		Expect(err).NotTo(HaveOccurred())
+		return res
+	}
+	// addRun creates a run with the given status.
+	addRun := func(issue int32, status factoryv1alpha1.FactoryRunStatus) *factoryv1alpha1.FactoryRun {
+		run := &factoryv1alpha1.FactoryRun{
+			ObjectMeta: metav1.ObjectMeta{Name: runKey(issue).Name, Namespace: namespace,
+				Labels: map[string]string{RepoLabel: repoName}},
+			Spec: factoryv1alpha1.FactoryRunSpec{RepoRef: repoName, Issue: issue},
 		}
-		factoryrun := &factoryv1alpha1.FactoryRun{}
+		Expect(k8sClient.Create(ctx, run)).To(Succeed())
+		run.Status = status
+		Expect(k8sClient.Status().Update(ctx, run)).To(Succeed())
+		return run
+	}
+	pending := factoryv1alpha1.FactoryRunStatus{Phase: factoryv1alpha1.PhasePending}
+	// coding is an attempt in progress at the given step.
+	coding := func(sessionID, taskID string, started time.Time) factoryv1alpha1.FactoryRunStatus {
+		return factoryv1alpha1.FactoryRunStatus{Phase: factoryv1alpha1.PhaseCoding, Attempt: 1, Branch: "factory/7",
+			SessionID: sessionID, TaskID: taskID, AttemptStartTime: &metav1.Time{Time: started}}
+	}
+	setAgentReady := func(ready metav1.ConditionStatus) {
+		a := kagentObject("Agent")
+		Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: agentName(repoName)}, a)).To(Succeed())
+		Expect(unstructured.SetNestedSlice(a.Object, []any{map[string]any{
+			"type": "Ready", "status": string(ready), "reason": "Test", "message": "test",
+			"lastTransitionTime": time.Now().UTC().Format(time.RFC3339),
+		}}, "status", "conditions")).To(Succeed())
+		Expect(k8sClient.Status().Update(ctx, a)).To(Succeed())
+	}
+	needsHuman := func(run *factoryv1alpha1.FactoryRun) *metav1.Condition {
+		Expect(run.Status.Phase).To(Equal(factoryv1alpha1.PhaseNeedsHuman))
+		return meta.FindStatusCondition(run.Status.Conditions, factoryv1alpha1.ConditionNeedsHuman)
+	}
 
-		BeforeEach(func() {
-			By("creating the custom resource for the Kind FactoryRun")
-			err := k8sClient.Get(ctx, typeNamespacedName, factoryrun)
-			if err != nil && errors.IsNotFound(err) {
-				resource := &factoryv1alpha1.FactoryRun{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:      resourceName,
-						Namespace: resourceNamespace,
-					},
-					Spec: factoryv1alpha1.FactoryRunSpec{RepoRef: "my-app", Issue: 42},
-				}
-				Expect(k8sClient.Create(ctx, resource)).To(Succeed())
+	BeforeEach(func() {
+		repoName = fmt.Sprintf("run-%d", time.Now().UnixNano())
+		repo := &factoryv1alpha1.FactoryRepo{
+			ObjectMeta: metav1.ObjectMeta{Name: repoName, Namespace: namespace},
+			Spec:       factoryv1alpha1.FactoryRepoSpec{Repo: "owner/my-app"},
+		}
+		Expect(k8sClient.Create(ctx, repo)).To(Succeed())
+		meta.SetStatusCondition(&repo.Status.Conditions, metav1.Condition{Type: factoryv1alpha1.ConditionReady,
+			Status: metav1.ConditionTrue, Reason: factoryv1alpha1.ReasonSetUp, Message: "set up"})
+		Expect(k8sClient.Status().Update(ctx, repo)).To(Succeed())
+
+		a := newKagentObject("Agent", agentName(repoName), repo)
+		a.Object["spec"] = map[string]any{"template": map[string]any{"ref": nameRef(AgentTemplateName)},
+			"harnessRef": nameRef(HarnessName)}
+		Expect(k8sClient.Create(ctx, a)).To(Succeed())
+		setAgentReady(metav1.ConditionTrue)
+
+		agents = &fakeAgents{}
+		r = &FactoryRunReconciler{Client: k8sClient, Scheme: k8sClient.Scheme(), Recorder: events.NewFakeRecorder(100),
+			APIReader: k8sClient, GitHub: &fakeGitHub{}, Agents: agents, AttemptTimeout: 30 * time.Minute}
+	})
+
+	AfterEach(func() {
+		var runs factoryv1alpha1.FactoryRunList
+		Expect(k8sClient.List(ctx, &runs, client.MatchingLabels{RepoLabel: repoName})).To(Succeed())
+		for i := range runs.Items {
+			run := &runs.Items[i]
+			if controllerutil.RemoveFinalizer(run, SessionFinalizer) {
+				Expect(k8sClient.Update(ctx, run)).To(Succeed())
+			}
+			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, run))).To(Succeed())
+		}
+		Expect(k8sClient.DeleteAllOf(ctx, kagentObject("Agent"), client.InNamespace(namespace),
+			client.MatchingLabels{RepoLabel: repoName})).To(Succeed())
+		Expect(k8sClient.Delete(ctx, &factoryv1alpha1.FactoryRepo{
+			ObjectMeta: metav1.ObjectMeta{Name: repoName, Namespace: namespace}})).To(Succeed())
+	})
+
+	Describe("starting an attempt", func() {
+		It("moves a Pending run to Coding", func() {
+			addRun(7, pending)
+			reconcileRun(7)
+
+			run := getRun(7)
+			Expect(run.Status.Phase).To(Equal(factoryv1alpha1.PhaseCoding))
+			Expect(run.Status.Attempt).To(Equal(int32(1)))
+			Expect(run.Status.Branch).To(Equal("factory/7"))
+			Expect(run.Status.AttemptStartTime).NotTo(BeNil())
+			Expect(run.Finalizers).To(ContainElement(SessionFinalizer))
+		})
+
+		It("waits for the Agent to be Ready", func() {
+			setAgentReady(metav1.ConditionFalse)
+			addRun(7, pending)
+			Expect(reconcileRun(7).RequeueAfter).To(Equal(waitForSlot))
+			Expect(getRun(7).Status.Phase).To(Equal(factoryv1alpha1.PhasePending))
+		})
+
+		It("waits for a free slot, oldest first", func() {
+			addRun(1, coding("s", "t", time.Now())) // holds the only slot
+			addRun(2, pending)
+			addRun(3, pending)
+			reconcileRun(3)
+			Expect(getRun(3).Status.Phase).To(Equal(factoryv1alpha1.PhasePending))
+
+			By("freeing the slot")
+			done := getRun(1)
+			done.Status.Phase = factoryv1alpha1.PhaseDone
+			Expect(k8sClient.Status().Update(ctx, done)).To(Succeed())
+			reconcileRun(3)
+			Expect(getRun(3).Status.Phase).To(Equal(factoryv1alpha1.PhasePending)) // run 2 is older
+			reconcileRun(2)
+			Expect(getRun(2).Status.Phase).To(Equal(factoryv1alpha1.PhaseCoding))
+		})
+	})
+
+	Describe("an attempt", func() {
+		It("creates a session, then sends the issue", func() {
+			addRun(7, coding("", "", time.Now()))
+			reconcileRun(7)
+			Expect(getRun(7).Status.SessionID).To(Equal("session-1"))
+
+			reconcileRun(7)
+			Expect(getRun(7).Status.TaskID).To(Equal("task-1"))
+			Expect(agents.sent).To(HaveLen(1))
+			msg := agents.sent[0]
+			for _, want := range []string{"Repo: https://github.com/owner/my-app (base branch: main)",
+				"Branch: factory/7", "Git author: factory[bot] <1+factory[bot]@users.noreply.github.com>",
+				"Issue #7: Add a flag", "Details"} {
+				Expect(msg).To(ContainSubstring(want))
 			}
 		})
 
-		AfterEach(func() {
-			resource := &factoryv1alpha1.FactoryRun{}
-			err := k8sClient.Get(ctx, typeNamespacedName, resource)
-			Expect(err).NotTo(HaveOccurred())
-
-			By("Cleanup the specific resource instance FactoryRun")
-			Expect(k8sClient.Delete(ctx, resource)).To(Succeed())
+		It("retries sending while the sandbox starts", func() {
+			agents.sendErr = errors.New("unavailable")
+			addRun(7, coding("session-1", "", time.Now()))
+			Expect(reconcileRun(7).RequeueAfter).To(Equal(waitToSend))
+			Expect(getRun(7).Status.TaskID).To(BeEmpty())
 		})
-		It("should successfully reconcile the resource", func() {
-			By("Reconciling the created resource")
-			controllerReconciler := &FactoryRunReconciler{
-				Client: k8sClient,
-				Scheme: k8sClient.Scheme(),
-			}
 
-			_, err := controllerReconciler.Reconcile(ctx, reconcile.Request{
-				NamespacedName: typeNamespacedName,
-			})
-			Expect(err).NotTo(HaveOccurred())
+		It("waits while the agent works", func() {
+			agents.task = agent.Task{State: "TASK_STATE_WORKING"}
+			addRun(7, coding("session-1", "task-1", time.Now()))
+			Expect(reconcileRun(7).RequeueAfter).To(Equal(waitForAgent))
+			Expect(getRun(7).Status.Phase).To(Equal(factoryv1alpha1.PhaseCoding))
+		})
+
+		It("records done", func() {
+			agents.task = doneTask("Pushed.\n" + `{"status": "done", "title": "Add a flag", "summary": "- Adds it"}`)
+			addRun(7, coding("session-1", "task-1", time.Now()))
+			Expect(reconcileRun(7).RequeueAfter).To(BeZero())
+
+			run := getRun(7)
+			Expect(run.Status.Phase).To(Equal(factoryv1alpha1.PhaseCoding)) // phase 3 opens the PR
+			c := meta.FindStatusCondition(run.Status.Conditions, factoryv1alpha1.ConditionAgentDone)
+			Expect(c).NotTo(BeNil())
+			Expect(c.Message).To(Equal("Add a flag"))
+		})
+
+		It("records blocked as NeedsHuman", func() {
+			agents.task = doneTask(`{"status": "blocked", "question": "Which flag name?"}`)
+			addRun(7, coding("session-1", "task-1", time.Now()))
+			reconcileRun(7)
+			c := needsHuman(getRun(7))
+			Expect(c.Reason).To(Equal(factoryv1alpha1.ReasonBlocked))
+			Expect(c.Message).To(Equal("Which flag name?"))
+		})
+
+		DescribeTable("gives up on a failed attempt",
+			func(task agent.Task, started time.Time, want string) {
+				agents.task = task
+				addRun(7, coding("session-1", "task-1", started))
+				reconcileRun(7)
+				c := needsHuman(getRun(7))
+				Expect(c.Reason).To(Equal(factoryv1alpha1.ReasonGaveUp))
+				Expect(strings.ToLower(c.Message)).To(ContainSubstring(want))
+			},
+			Entry("no JSON result", doneTask("I changed it."), time.Now(), "valid json result"),
+			Entry("the task failed", agent.Task{State: "TASK_STATE_FAILED", Ended: true}, time.Now(), "task_state_failed"),
+			Entry("timed out", agent.Task{State: "TASK_STATE_WORKING"}, time.Now().Add(-time.Hour), "timed out"),
+		)
+	})
+
+	Describe("ending a run", func() {
+		It("deletes the session of a cancelled run", func() {
+			run := addRun(7, coding("session-1", "task-1", time.Now()))
+			controllerutil.AddFinalizer(run, SessionFinalizer)
+			Expect(k8sClient.Update(ctx, run)).To(Succeed())
+			run.Status.Phase = factoryv1alpha1.PhaseCancelled
+			Expect(k8sClient.Status().Update(ctx, run)).To(Succeed())
+
+			reconcileRun(7)
+			Expect(agents.deleted).To(Equal([]string{"session-1"}))
+			run = getRun(7)
+			Expect(run.Status.SessionID).To(BeEmpty())
+			Expect(run.Finalizers).NotTo(ContainElement(SessionFinalizer))
+		})
+
+		It("deletes the session before a deleted run goes", func() {
+			run := addRun(7, coding("session-1", "task-1", time.Now()))
+			controllerutil.AddFinalizer(run, SessionFinalizer)
+			Expect(k8sClient.Update(ctx, run)).To(Succeed())
+			Expect(k8sClient.Delete(ctx, run)).To(Succeed())
+
+			reconcileRun(7)
+			Expect(agents.deleted).To(Equal([]string{"session-1"}))
+			err := k8sClient.Get(ctx, runKey(7), &factoryv1alpha1.FactoryRun{})
+			Expect(err).To(MatchError(ContainSubstring("not found")))
 		})
 	})
 })

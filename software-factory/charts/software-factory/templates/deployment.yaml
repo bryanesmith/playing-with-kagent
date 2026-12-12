@@ -31,6 +31,7 @@ spec:
             - --github-app-id={{ required "githubApp.id is required" .Values.githubApp.id }}
             - --github-app-key=/etc/factory/github-app/private-key.pem
             - --poll-interval={{ .Values.pollInterval }}
+            - --attempt-timeout={{ .Values.attemptTimeout }}
           ports:
             - name: health
               containerPort: 8081
