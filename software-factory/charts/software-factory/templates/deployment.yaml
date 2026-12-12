@@ -32,6 +32,7 @@ spec:
             - --github-app-key=/etc/factory/github-app/private-key.pem
             - --poll-interval={{ .Values.pollInterval }}
             - --attempt-timeout={{ .Values.attemptTimeout }}
+            - --max-attempts={{ .Values.maxAttempts }}
           ports:
             - name: health
               containerPort: 8081

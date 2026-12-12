@@ -49,6 +49,7 @@ type FactoryRunReconciler struct {
 	GitHub         githubapp.Client
 	Agents         agent.Client
 	AttemptTimeout time.Duration
+	MaxAttempts    int32
 }
 
 // +kubebuilder:rbac:groups=factory.bryanesmith.github.io,resources=factoryruns,verbs=get;list;watch;update,namespace=kagent
@@ -67,6 +68,9 @@ func (r *FactoryRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	if !run.DeletionTimestamp.IsZero() {
 		return ctrl.Result{}, r.endSession(ctx, &run)
 	}
+	if _, ok := run.Annotations[factoryv1alpha1.RetryAnnotation]; ok {
+		return r.retryRequested(ctx, &run)
+	}
 
 	switch run.Status.Phase {
 	case factoryv1alpha1.PhasePending:
@@ -75,8 +79,10 @@ func (r *FactoryRunReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		return r.code(ctx, &run)
 	case factoryv1alpha1.PhaseAwaitingCI:
 		return r.awaitCI(ctx, &run)
-	case factoryv1alpha1.PhaseInReview, factoryv1alpha1.PhaseNeedsHuman:
+	case factoryv1alpha1.PhaseInReview:
 		return r.awaitMerge(ctx, &run)
+	case factoryv1alpha1.PhaseNeedsHuman:
+		return r.awaitHuman(ctx, &run)
 	case factoryv1alpha1.PhaseDone, factoryv1alpha1.PhaseCancelled:
 		return ctrl.Result{}, r.endSession(ctx, &run)
 	}
@@ -120,6 +126,11 @@ func (r *FactoryRunReconciler) start(ctx context.Context, run *factoryv1alpha1.F
 	logf.FromContext(ctx).Info("Started attempt", "attempt", 1, "branch", run.Status.Branch)
 	r.Recorder.Eventf(run, nil, corev1.EventTypeNormal, "Started", "StartAttempt",
 		"Attempt 1 started on branch %s", run.Status.Branch)
+	// Not fatal: the comment only tells people the factory is on it.
+	comment := fmt.Sprintf("The factory picked up this issue. An agent is working on it on branch `%s`.", run.Status.Branch)
+	if err := r.GitHub.Comment(ctx, repo.Spec.Repo, int(run.Spec.Issue), comment); err != nil {
+		r.Recorder.Eventf(run, nil, corev1.EventTypeWarning, "CommentFailed", "Comment", "%v", err)
+	}
 	return ctrl.Result{}, nil
 }
 
@@ -176,7 +187,14 @@ func (r *FactoryRunReconciler) code(ctx context.Context, run *factoryv1alpha1.Fa
 		return r.openPR(ctx, run)
 	}
 	if started := run.Status.AttemptStartTime; started != nil && time.Since(started.Time) > r.AttemptTimeout {
-		return ctrl.Result{}, r.giveUp(ctx, run, "The attempt timed out after %s", r.AttemptTimeout)
+		if run.Status.TaskID != "" {
+			if err := r.Agents.Cancel(ctx, run.Status.SessionID, run.Status.TaskID); err != nil {
+				log.Info("Couldn't cancel the timed-out task", "error", err.Error()) // it may have ended
+			}
+		}
+		return ctrl.Result{}, r.fail(ctx, run, fmt.Sprintf("The attempt timed out after %s", r.AttemptTimeout),
+			fmt.Sprintf("Your last attempt timed out after %s and was stopped. Continue where you left off, push to %s, %s",
+				r.AttemptTimeout, run.Status.Branch, endWithResult))
 	}
 
 	switch {
@@ -207,7 +225,8 @@ func (r *FactoryRunReconciler) code(ctx context.Context, run *factoryv1alpha1.Fa
 			return ctrl.Result{}, err
 		}
 		if run.Status.TaskID == "" { // dropped by an old CRD: stop, or every retry sends again
-			return ctrl.Result{}, r.giveUp(ctx, run, "status.taskID wasn't saved; update the CRDs (make install)")
+			return ctrl.Result{}, r.needsHuman(ctx, run, factoryv1alpha1.ReasonGaveUp,
+				"status.taskID wasn't saved; update the CRDs (make install)")
 		}
 		return ctrl.Result{RequeueAfter: waitForAgent}, nil
 	}
@@ -217,7 +236,9 @@ func (r *FactoryRunReconciler) code(ctx context.Context, run *factoryv1alpha1.Fa
 	case err != nil:
 		return ctrl.Result{}, err
 	case task.Ended:
-		return ctrl.Result{}, r.giveUp(ctx, run, "The agent's task ended in state %s", task.State)
+		return ctrl.Result{}, r.fail(ctx, run, fmt.Sprintf("The agent's task ended in state %s", task.State),
+			fmt.Sprintf("Your last turn ended in state %s. Continue where you left off, push to %s, %s",
+				task.State, run.Status.Branch, endWithResult))
 	case !task.Done:
 		return ctrl.Result{RequeueAfter: waitForAgent}, nil
 	}
@@ -225,7 +246,10 @@ func (r *FactoryRunReconciler) code(ctx context.Context, run *factoryv1alpha1.Fa
 	result, err := agent.ParseResult(task.Reply)
 	switch {
 	case err != nil:
-		return ctrl.Result{}, r.giveUp(ctx, run, "%v", err)
+		return ctrl.Result{}, r.fail(ctx, run, err.Error(),
+			"Your last reply didn't end with the JSON result line. If you've finished, end your reply with one line: "+
+				`{"status": "done", "title": "...", "summary": "..."}, or {"status": "blocked", "question": "..."} `+
+				"if you need a human.")
 	case result.Status == agent.StatusBlocked:
 		return ctrl.Result{}, r.needsHuman(ctx, run, factoryv1alpha1.ReasonBlocked, result.Question)
 	}
@@ -278,25 +302,6 @@ func (r *FactoryRunReconciler) message(ctx context.Context, run *factoryv1alpha1
 	return fmt.Sprintf("Repo: https://github.com/%s (base branch: %s)\nBranch: %s\nGit author: %s <%s>\n\nIssue #%d: %s\n\n%s\n",
 		repo.Spec.Repo, repo.Spec.BaseBranch, run.Status.Branch, bot.Name, bot.Email,
 		issue.Number, issue.Title, issue.Body), nil
-}
-
-// giveUp moves the run to NeedsHuman because the attempt failed. Phase 3
-// retries before giving up.
-func (r *FactoryRunReconciler) giveUp(ctx context.Context, run *factoryv1alpha1.FactoryRun, format string, args ...any) error {
-	return r.needsHuman(ctx, run, factoryv1alpha1.ReasonGaveUp, fmt.Sprintf(format, args...))
-}
-
-func (r *FactoryRunReconciler) needsHuman(ctx context.Context, run *factoryv1alpha1.FactoryRun, reason, message string) error {
-	run.Status.Phase = factoryv1alpha1.PhaseNeedsHuman
-	meta.SetStatusCondition(&run.Status.Conditions, metav1.Condition{
-		Type: factoryv1alpha1.ConditionNeedsHuman, Status: metav1.ConditionTrue, Reason: reason, Message: message,
-	})
-	if err := r.Status().Update(ctx, run); err != nil {
-		return err
-	}
-	logf.FromContext(ctx).Info("Needs a human", "reason", reason, "message", message)
-	r.Recorder.Eventf(run, nil, corev1.EventTypeWarning, reason, "NeedsHuman", "%s", message)
-	return nil
 }
 
 // endSession deletes a finished or deleted run's kagent session, then lets

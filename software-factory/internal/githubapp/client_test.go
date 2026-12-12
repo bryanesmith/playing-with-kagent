@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -42,6 +43,9 @@ type fakeGitHub struct {
 	gqlErrors bool     // GraphQL answers with errors
 	checkRuns string   // JSON check runs on commit abc
 	statuses  string   // JSON commit statuses on commit abc
+	comments  []string // bodies of comments on issue 7
+	labels    []string // bodies of label additions to issue 7
+	unlabeled []string // labels removed from issue 7
 }
 
 func (f *fakeGitHub) record(list *[]string, r *http.Request) {
@@ -82,10 +86,26 @@ func (f *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusCreated)
 		respond(w, `{"token": %q, "expires_at": %q}`, testToken, time.Now().Add(time.Hour).Format(time.RFC3339))
 
+	// A job log's signed download URL: no token.
+	case r.URL.Path == "/logs/55":
+		var b strings.Builder
+		for i := 1; i <= 300; i++ {
+			fmt.Fprintf(&b, "line %d\n", i)
+		}
+		respond(w, "%s", b.String())
+
 	// Repo endpoints: authenticated with the repo's token.
 	case auth != "token "+testToken:
 		f.t.Errorf("%s: want the installation token, got %q", r.URL.Path, auth)
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
+	default:
+		f.serveRepo(w, r)
+	}
+}
+
+// serveRepo serves the repo endpoints.
+func (f *fakeGitHub) serveRepo(w http.ResponseWriter, r *http.Request) {
+	switch {
 	case r.URL.Path == repoPath:
 		respond(w, `{"allow_auto_merge": true}`)
 	case r.URL.Path == repoPath+"/branches/main":
@@ -104,7 +124,22 @@ func (f *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case r.URL.Path == "/users/my-factory[bot]":
 		respond(w, `{"id": 12345, "login": "my-factory[bot]"}`)
 	case r.URL.Path == repoPath+"/issues/7":
-		respond(w, `{"number": 7, "title": "Add a flag", "body": "Details"}`)
+		respond(w, `{"number": 7, "title": "Add a flag", "body": "Details", "labels": [{"name": "factory"}, {"name": "needs-human"}]}`)
+	case r.URL.Path == repoPath+"/issues/7/comments":
+		f.record(&f.comments, r)
+		w.WriteHeader(http.StatusCreated)
+		respond(w, `{"id": 1}`)
+	case r.URL.Path == repoPath+"/issues/7/labels":
+		f.record(&f.labels, r)
+		respond(w, `[]`)
+	case r.URL.Path == repoPath+"/issues/7/labels/needs-human" && r.Method == http.MethodDelete:
+		f.unlabeled = append(f.unlabeled, "needs-human")
+		respond(w, `[]`)
+	case r.URL.Path == repoPath+"/branches/factory/7":
+		respond(w, `{"name": "factory/7", "commit": {"sha": "abc"}}`)
+	case r.URL.Path == repoPath+"/actions/jobs/55/logs":
+		w.Header().Set("Location", fmt.Sprintf("http://%s/logs/55", r.Host))
+		w.WriteHeader(http.StatusFound)
 	case r.URL.Path == repoPath+"/issues":
 		f.serveIssues(w, r)
 	case r.URL.Path == repoPath+"/compare/main...factory/7":
@@ -314,7 +349,8 @@ func TestIssueAndBot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if is != (Issue{Number: 7, Title: "Add a flag", Body: "Details"}) {
+	if is.Number != 7 || is.Title != "Add a flag" || is.Body != "Details" ||
+		!slices.Equal(is.Labels, []string{"factory", "needs-human"}) {
 		t.Errorf("Issue = %+v", is)
 	}
 
@@ -400,6 +436,74 @@ func TestChecks(t *testing.T) {
 				t.Errorf("Checks = %+v, %v; want %+v", got, err, tt.want)
 			}
 		})
+	}
+}
+
+func TestIssueUpdates(t *testing.T) {
+	ctx := context.Background()
+	app, fake := newTestApp(t, true)
+
+	head, err := app.BranchHead(ctx, testRepo, "factory/7")
+	if err != nil || head != "abc" {
+		t.Errorf("BranchHead = %q, %v; want abc", head, err)
+	}
+	head, err = app.BranchHead(ctx, testRepo, "factory/9")
+	if err != nil || head != "" {
+		t.Errorf("BranchHead (missing) = %q, %v; want empty", head, err)
+	}
+	if err := app.Comment(ctx, testRepo, 7, "Hello"); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.AddLabel(ctx, testRepo, 7, "needs-human"); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.RemoveLabel(ctx, testRepo, 7, "needs-human"); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.RemoveLabel(ctx, testRepo, 7, "missing"); err != nil {
+		t.Errorf("RemoveLabel of a missing label: %v", err)
+	}
+	if !slices.Equal(fake.comments, []string{`{"body":"Hello"}` + "\n"}) ||
+		!slices.Equal(fake.labels, []string{`["needs-human"]` + "\n"}) ||
+		!slices.Equal(fake.unlabeled, []string{"needs-human"}) {
+		t.Errorf("comments %q, labels %q, unlabeled %q", fake.comments, fake.labels, fake.unlabeled)
+	}
+}
+
+func TestCheckDetails(t *testing.T) {
+	tests := []struct {
+		name, runs, statuses, want string
+	}{
+		{"Actions: the log's last 200 lines",
+			`[{"id": 55, "name": "test", "status": "completed", "conclusion": "failure", "app": {"slug": "github-actions"}}]`,
+			`[{"context": "lint", "state": "success"}]`, "line 101\n"},
+		{"other CI: its output",
+			`[{"id": 56, "name": "test", "status": "completed", "conclusion": "failure", "app": {"slug": "circleci"},
+			   "output": {"title": "2 tests failed", "summary": "TestA, TestB"}}]`,
+			`[{"context": "lint", "state": "success"}]`, "2 tests failed\n\nTestA, TestB"},
+		{"a commit status: its description and link",
+			`[{"name": "test", "status": "completed", "conclusion": "success"}]`,
+			`[{"context": "lint", "state": "failure", "description": "3 issues", "target_url": "https://ci.example/1"}]`,
+			"3 issues\nhttps://ci.example/1"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			app, fake := newTestApp(t, true)
+			fake.checkRuns, fake.statuses = tt.runs, tt.statuses
+			got, err := app.Checks(context.Background(), testRepo, testBase, "abc")
+			if err != nil || got.State != ChecksFailed || !strings.HasPrefix(got.Details, tt.want) {
+				t.Errorf("Checks = %+v, %v; want details starting %q", got, err, tt.want)
+			}
+		})
+	}
+}
+
+func TestTail(t *testing.T) {
+	if got := tail("a\nb\nc\n", 2, 100); got != "b\nc" {
+		t.Errorf("tail lines = %q", got)
+	}
+	if got := tail("abcdef", 10, 3); got != "def" {
+		t.Errorf("tail bytes = %q", got)
 	}
 }
 

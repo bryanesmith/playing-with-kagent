@@ -229,6 +229,7 @@ status:
   sessionID: 8bd650a8-…        # kagent session, for troubleshooting
   taskID: 1f0c42e7-…           # A2A task of the attempt's message
   branch: factory/42
+  commitSHA: 3f9c1e2…          # the commit CI checks; a retry must push a new one
   pullRequest: 57
   conditions:
     - type: AgentDone          # the agent reported "done"; message = PR title
@@ -294,13 +295,19 @@ remembers what it tried:
 |---|---|
 | A required check fails | The check's name, plus the last ~200 lines of its log (GitHub Actions) or its published output (other CI) |
 | No JSON result, or invalid JSON | The expected format |
-| No new commits on the branch | "Push your commits to `factory/42`" |
-| No reply within `attemptTimeout` | "Your last attempt timed out; continue" |
+| No new commits on the branch: none ahead of the base, or the same `commitSHA` as the last attempt | "Push your commits to `factory/42`" |
+| The agent's task failed or was cancelled | The task's state; "continue" |
+| No reply within `attemptTimeout` | The operator cancels the task first. "Your last attempt timed out; continue" |
 
 After `maxAttempts` failed attempts, the operator comments the last failure
 and adds `needs-human`; the PR stays open. The `retry` annotation starts a
-new attempt in the same session and resets the count. Removing and
-re-adding the `factory` label starts over with a new session.
+new attempt in the same session and resets the count; on a run with a
+question, it sends the issue again, like removing `needs-human`. The
+operator removes the annotation, and ignores it on runs that aren't
+`NeedsHuman`. Removing and re-adding the `factory` label starts over with a
+new session.
+
+`kubectl -n kagent get factoryruns -o wide` adds the `COMMIT` column.
 
 ## Onboarding
 1. **Configure the repo** as in the user guide's best practices: auto-merge
@@ -380,10 +387,15 @@ or `describe`):
 | FactoryRepo | `RunCreated` | A labeled issue got a new run |
 | FactoryRun | `NotLabeled` | The run was cancelled: its issue was closed or lost the label |
 | FactoryRun | `Restarted` | The issue was labeled again; the run is `Pending` |
-| FactoryRun | `Started` | An attempt started on the run's branch |
+| FactoryRun | `Started` | An attempt started on the run's branch; the factory comments on the issue |
+| FactoryRun | `Retrying` (Warning) | An attempt failed; the message says why, and the next attempt started |
+| FactoryRun | `Answered` | `needs-human` was removed from a question; the updated issue went to the agent |
+| FactoryRun | `Retried` | The `retry` annotation started a new attempt |
+| FactoryRun | `RetryIgnored` (Warning) | The `retry` annotation was on a run that isn't `NeedsHuman` |
+| FactoryRun | `CommentFailed`, `LabelFailed` (Warning) | A comment or label change on the issue failed; the run goes on |
 | FactoryRun | `Done` | The agent pushed the branch; the message has the PR title |
-| FactoryRun | `Blocked` (Warning) | The agent asked a question; the message has it |
-| FactoryRun | `GaveUp` (Warning) | The attempt failed: the agent's task ended, its reply had no valid result, it timed out, it pushed no commits, or a required check failed |
+| FactoryRun | `Blocked` (Warning) | The agent asked a question; the factory commented it and added `needs-human` |
+| FactoryRun | `GaveUp` (Warning) | The last of `maxAttempts` attempts failed; the factory commented and added `needs-human` |
 | FactoryRun | `PullRequestOpened` | The PR is open; the message has its number |
 | FactoryRun | `AutoMergeFailed` (Warning) | GitHub refused auto-merge; the run goes on, and a human merges |
 | FactoryRun | `ChecksPassed` | Required checks passed; the run is `InReview` |

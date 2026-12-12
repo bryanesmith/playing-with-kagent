@@ -61,6 +61,7 @@ func main() {
 	var pollInterval time.Duration
 	var kagentURL string
 	var attemptTimeout time.Duration
+	var maxAttempts int
 	var tlsOpts []func(*tls.Config)
 	flag.Int64Var(&githubAppID, "github-app-id", 0, "The GitHub App's ID.")
 	flag.StringVar(&githubAppKeyPath, "github-app-key", "/etc/factory/github-app/private-key.pem",
@@ -71,6 +72,7 @@ func main() {
 		"kagent's controller API (sessions and A2A).")
 	flag.DurationVar(&attemptTimeout, "attempt-timeout", 30*time.Minute,
 		"How long an attempt may take before it counts as failed.")
+	flag.IntVar(&maxAttempts, "max-attempts", 3, "Attempts per run before it needs a human.")
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
 		"Use :8443 for HTTPS or :8080 for HTTP, or leave as 0 to disable the metrics service.")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "The address the probe endpoint binds to.")
@@ -226,6 +228,7 @@ func main() {
 		GitHub:         gitHub,
 		Agents:         agents,
 		AttemptTimeout: attemptTimeout,
+		MaxAttempts:    int32(max(1, min(maxAttempts, 100))), //nolint:gosec // clamped
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "factoryrun")
 		os.Exit(1)

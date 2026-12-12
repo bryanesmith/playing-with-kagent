@@ -17,6 +17,9 @@ pollInterval: 60s
 # How long an agent attempt may take before it counts as failed.
 attemptTimeout: 30m
 
+# Attempts per run before the factory gives up and labels the issue needs-human.
+maxAttempts: 3
+
 githubApp:
   # The GitHub App's ID (required).
   id: ""

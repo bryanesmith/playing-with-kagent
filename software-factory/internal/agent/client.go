@@ -26,6 +26,8 @@ type Client interface {
 	Send(ctx context.Context, sessionID, text string) (string, error)
 	// Task returns the task's state, and the agent's reply once it's done.
 	Task(ctx context.Context, sessionID, taskID string) (Task, error)
+	// Cancel stops a running task, e.g. one that timed out.
+	Cancel(ctx context.Context, sessionID, taskID string) error
 	// DeleteSession stops and deletes the session. A missing session is not
 	// an error.
 	DeleteSession(ctx context.Context, sessionID string) error
@@ -132,6 +134,18 @@ func replyText(t *a2a.Task) string {
 		}
 	}
 	return b.String()
+}
+
+// Cancel implements Client.
+func (k *Kagent) Cancel(ctx context.Context, sessionID, taskID string) error {
+	c, err := k.gw.A2A.ForSession(ctx, sessionID)
+	if err != nil {
+		return fmt.Errorf("A2A client for session %s: %w", sessionID, err)
+	}
+	if _, err := c.CancelTask(ctx, &a2a.CancelTaskRequest{ID: a2a.TaskID(taskID)}); err != nil {
+		return fmt.Errorf("cancel task %s: %w", taskID, err)
+	}
+	return nil
 }
 
 // DeleteSession implements Client.

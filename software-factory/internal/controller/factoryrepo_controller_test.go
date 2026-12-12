@@ -46,6 +46,30 @@ type fakeGitHub struct {
 	autoMergeErr error                 // returned by EnableAutoMerge
 	pr           githubapp.PullRequest // returned by PullRequest
 	checks       githubapp.Checks      // returned by Checks
+	head         string                // returned by BranchHead
+	issueLabels  []string              // labels of the issue returned by Issue
+	comments     []string              // comments posted
+	labeled      []string              // labels added
+	unlabeled    []string              // labels removed
+}
+
+func (f *fakeGitHub) BranchHead(context.Context, string, string) (string, error) {
+	return f.head, f.err
+}
+
+func (f *fakeGitHub) Comment(_ context.Context, _ string, _ int, body string) error {
+	f.comments = append(f.comments, body)
+	return f.err
+}
+
+func (f *fakeGitHub) AddLabel(_ context.Context, _ string, _ int, label string) error {
+	f.labeled = append(f.labeled, label)
+	return f.err
+}
+
+func (f *fakeGitHub) RemoveLabel(_ context.Context, _ string, _ int, label string) error {
+	f.unlabeled = append(f.unlabeled, label)
+	return f.err
 }
 
 func (f *fakeGitHub) CommitsAhead(context.Context, string, string, string) (int, error) {
@@ -116,7 +140,7 @@ func (f *fakeGitHub) GitToken(context.Context, string) (githubapp.Token, error) 
 }
 
 func (f *fakeGitHub) Issue(_ context.Context, _ string, number int) (githubapp.Issue, error) {
-	return githubapp.Issue{Number: number, Title: testTitle, Body: "Details"}, f.err
+	return githubapp.Issue{Number: number, Title: testTitle, Body: "Details", Labels: f.issueLabels}, f.err
 }
 
 func (f *fakeGitHub) Bot(context.Context, string) (githubapp.Bot, error) {
@@ -198,7 +222,7 @@ var _ = Describe("FactoryRepo Controller", func() {
 			metav1.ConditionFalse, factoryv1alpha1.ReasonAppNotInstalled),
 		Entry("base branch missing", &fakeGitHub{noBranch: true},
 			metav1.ConditionFalse, factoryv1alpha1.ReasonBaseBranchNotFound),
-		Entry("factory label missing", &fakeGitHub{noLabels: map[string]bool{"factory": true}},
+		Entry("factory label missing", &fakeGitHub{noLabels: map[string]bool{testLabel: true}},
 			metav1.ConditionFalse, factoryv1alpha1.ReasonLabelMissing),
 		Entry("needs-human label missing", &fakeGitHub{noLabels: map[string]bool{NeedsHumanLabel: true}},
 			metav1.ConditionFalse, factoryv1alpha1.ReasonLabelMissing),

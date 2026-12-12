@@ -5,6 +5,7 @@ import (
 	"crypto/rsa"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"sync"
@@ -62,6 +63,14 @@ type Client interface {
 	// Checks returns the state of the checks the base branch's rules require,
 	// on the commit sha.
 	Checks(ctx context.Context, repo, base, sha string) (Checks, error)
+	// BranchHead returns the branch's head commit; "" if it doesn't exist.
+	BranchHead(ctx context.Context, repo, branch string) (string, error)
+	// Comment comments on an issue or pull request.
+	Comment(ctx context.Context, repo string, number int, body string) error
+	// AddLabel adds a label to an issue.
+	AddLabel(ctx context.Context, repo string, number int, label string) error
+	// RemoveLabel removes a label from an issue; a missing label is fine.
+	RemoveLabel(ctx context.Context, repo string, number int, label string) error
 }
 
 // NewPullRequest is a pull request to open.
@@ -87,6 +96,9 @@ const (
 type Checks struct {
 	State  string
 	Failed string // the first failed check's name, when State is ChecksFailed
+	// Details of the failed check: the end of its log for GitHub Actions,
+	// otherwise the output or description it published.
+	Details string
 }
 
 // Bot is the App's bot user: "<slug>[bot]" with its noreply email, so
@@ -112,6 +124,7 @@ type Issue struct {
 	Number int
 	Title  string
 	Body   string
+	Labels []string
 }
 
 const (
@@ -119,6 +132,11 @@ const (
 	requestTimeout = 30 * time.Second
 	issuesPerPage  = 100
 	prOpen         = "open" // a pull request's open state
+
+	// How much of a failed GitHub Actions job's log the agent gets.
+	logLines   = 200
+	logMaxSize = 20_000           // bytes, after taking the last lines
+	logMaxRead = 10 * 1024 * 1024 // bytes read from GitHub
 )
 
 // App calls GitHub as a GitHub App. Each repo gets its own installation
@@ -261,7 +279,7 @@ func (a *App) Issue(ctx context.Context, repo string, number int) (Issue, error)
 	if err != nil {
 		return Issue{}, fmt.Errorf("get issue %s#%d: %w", repo, number, a.forget(repo, err))
 	}
-	return Issue{Number: is.GetNumber(), Title: is.GetTitle(), Body: is.GetBody()}, nil
+	return issueFrom(is), nil
 }
 
 // Bot implements Client. The App's slug comes from GET /app (JWT); the bot
@@ -404,28 +422,76 @@ func (a *App) Checks(ctx context.Context, repo, base, sha string) (Checks, error
 	if err != nil {
 		return Checks{}, fmt.Errorf("list check runs for %s of %s: %w", sha, repo, a.forget(repo, err))
 	}
+	checkRuns := map[string]*github.CheckRun{}
 	for _, run := range runs.CheckRuns {
 		states[run.GetName()] = checkRunState(run)
+		checkRuns[run.GetName()] = run
 	}
 	combined, _, err := c.Repositories.GetCombinedStatus(ctx, owner, name, sha, &github.ListOptions{PerPage: 100})
 	if err != nil {
 		return Checks{}, fmt.Errorf("get statuses for %s of %s: %w", sha, repo, a.forget(repo, err))
 	}
+	statuses := map[string]*github.RepoStatus{}
 	for _, st := range combined.Statuses {
 		states[st.GetContext()] = statusState(st.GetState())
+		statuses[st.GetContext()] = st
 	}
 
 	out := Checks{State: ChecksPassed}
 	for _, check := range required {
 		switch states[check] {
 		case ChecksFailed:
-			return Checks{State: ChecksFailed, Failed: check}, nil
+			failed := Checks{State: ChecksFailed, Failed: check}
+			if st, ok := statuses[check]; ok {
+				failed.Details = strings.TrimSpace(st.GetDescription() + "\n" + st.GetTargetURL())
+			} else {
+				failed.Details = a.checkRunDetails(ctx, c, owner, name, checkRuns[check])
+			}
+			return failed, nil
 		case ChecksPassed:
 		default: // missing or running
 			out.State = ChecksPending
 		}
 	}
 	return out, nil
+}
+
+// checkRunDetails returns the end of a GitHub Actions job's log, or another
+// CI's published output. Errors only lose details, so they're returned as text.
+func (a *App) checkRunDetails(ctx context.Context, c *github.Client, owner, name string, run *github.CheckRun) string {
+	if run.GetApp().GetSlug() != "github-actions" {
+		out := run.GetOutput()
+		return strings.TrimSpace(strings.Join([]string{out.GetTitle(), out.GetSummary(), out.GetText()}, "\n\n"))
+	}
+	// An Actions check run's ID is its job's ID.
+	logURL, _, err := c.Actions.GetWorkflowJobLogs(ctx, owner, name, run.GetID(), 3)
+	if err != nil {
+		return fmt.Sprintf("(couldn't get the job log: %v)", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, logURL.String(), nil)
+	if err != nil {
+		return fmt.Sprintf("(couldn't get the job log: %v)", err)
+	}
+	resp, err := (&http.Client{Timeout: requestTimeout}).Do(req) // a signed URL: no token
+	if err != nil {
+		return fmt.Sprintf("(couldn't get the job log: %v)", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, logMaxRead))
+	if err != nil {
+		return fmt.Sprintf("(couldn't read the job log: %v)", err)
+	}
+	return tail(string(body), logLines, logMaxSize)
+}
+
+// tail returns the last n lines of s, at most maxSize bytes.
+func tail(s string, n, maxSize int) string {
+	lines := strings.Split(strings.TrimRight(s, "\n"), "\n")
+	s = strings.Join(lines[max(0, len(lines)-n):], "\n")
+	if len(s) > maxSize {
+		s = s[len(s)-maxSize:]
+	}
+	return s
 }
 
 func checkRunState(run *github.CheckRun) string {
@@ -447,6 +513,70 @@ func statusState(state string) string {
 		return ChecksFailed
 	}
 	return ChecksPending
+}
+
+// BranchHead implements Client.
+func (a *App) BranchHead(ctx context.Context, repo, branch string) (string, error) {
+	c, owner, name, err := a.repoClient(ctx, repo)
+	if err != nil {
+		return "", err
+	}
+	b, resp, err := c.Repositories.GetBranch(ctx, owner, name, branch, 0)
+	if isStatus(resp, http.StatusNotFound) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("get branch %s of %s: %w", branch, repo, a.forget(repo, err))
+	}
+	return b.GetCommit().GetSHA(), nil
+}
+
+// Comment implements Client.
+func (a *App) Comment(ctx context.Context, repo string, number int, body string) error {
+	c, owner, name, err := a.repoClient(ctx, repo)
+	if err != nil {
+		return err
+	}
+	if _, _, err := c.Issues.CreateComment(ctx, owner, name, number, github.IssueCommentRequest{Body: body}); err != nil {
+		return fmt.Errorf("comment on %s#%d: %w", repo, number, a.forget(repo, err))
+	}
+	return nil
+}
+
+// AddLabel implements Client.
+func (a *App) AddLabel(ctx context.Context, repo string, number int, label string) error {
+	c, owner, name, err := a.repoClient(ctx, repo)
+	if err != nil {
+		return err
+	}
+	if _, _, err := c.Issues.AddLabelsToIssue(ctx, owner, name, number, []string{label}); err != nil {
+		return fmt.Errorf("add label %q to %s#%d: %w", label, repo, number, a.forget(repo, err))
+	}
+	return nil
+}
+
+// RemoveLabel implements Client.
+func (a *App) RemoveLabel(ctx context.Context, repo string, number int, label string) error {
+	c, owner, name, err := a.repoClient(ctx, repo)
+	if err != nil {
+		return err
+	}
+	resp, err := c.Issues.RemoveLabelForIssue(ctx, owner, name, number, label)
+	if isStatus(resp, http.StatusNotFound) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("remove label %q from %s#%d: %w", label, repo, number, a.forget(repo, err))
+	}
+	return nil
+}
+
+func issueFrom(i *github.Issue) Issue {
+	out := Issue{Number: i.GetNumber(), Title: i.GetTitle(), Body: i.GetBody()}
+	for _, l := range i.Labels {
+		out.Labels = append(out.Labels, l.GetName())
+	}
+	return out
 }
 
 // forget drops a repo's cached client when its token can't be minted, e.g.
@@ -552,7 +682,7 @@ func (a *App) ListLabeledIssues(ctx context.Context, repo, label, etag string) (
 		}
 		for _, i := range page {
 			if !i.IsPullRequest() {
-				issues = append(issues, Issue{Number: i.GetNumber(), Title: i.GetTitle(), Body: i.GetBody()})
+				issues = append(issues, issueFrom(i))
 			}
 		}
 		if resp.NextPage == 0 {
