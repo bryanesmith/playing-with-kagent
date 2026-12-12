@@ -11,15 +11,16 @@ concepts, then shows code from the projects.
 | 4 | [Kubernetes fundamentals](#4-kubernetes-fundamentals) | Both |
 | 5 | [kubectl and plugins](#5-kubectl-and-plugins) | Both |
 | 6 | [Kubernetes RBAC and admission](#6-kubernetes-rbac-and-admission) | Both |
-| 7 | [kind](#7-kind) | Both |
-| 8 | [EKS](#8-eks) | eks-kagent-demo |
-| 9 | [Helm](#9-helm) | Both |
-| 10 | [How operators work](#10-how-operators-work) | software-factory |
-| 11 | [Kubebuilder and controller-runtime](#11-kubebuilder-and-controller-runtime) | software-factory |
-| 12 | [GitHub Apps](#12-github-apps) | software-factory |
-| 13 | [kagent](#13-kagent) | Both |
-| 14 | [Agent Substrate](#14-agent-substrate) | Both |
-| 15 | [A2A](#15-a2a) | software-factory |
+| 7 | [Admission webhooks](#7-admission-webhooks) | software-factory |
+| 8 | [kind](#8-kind) | Both |
+| 9 | [EKS](#9-eks) | eks-kagent-demo |
+| 10 | [Helm](#10-helm) | Both |
+| 11 | [How operators work](#11-how-operators-work) | software-factory |
+| 12 | [Kubebuilder and controller-runtime](#12-kubebuilder-and-controller-runtime) | software-factory |
+| 13 | [GitHub Apps](#13-github-apps) | software-factory |
+| 14 | [kagent](#14-kagent) | Both |
+| 15 | [Agent Substrate](#15-agent-substrate) | Both |
+| 16 | [A2A](#16-a2a) | software-factory |
 
 ---
 
@@ -552,7 +553,7 @@ kubeconfig (~/.kube/config, or $KUBECONFIG)
 - **Context** = cluster + user + namespace. `--context` overrides it for one
   command, which is safer in scripts than switching the default.
 - **Exec credentials:** EKS kubeconfigs run `aws eks get-token` to mint a
-  short-lived token on each call (see [EKS](#8-eks)).
+  short-lived token on each call (see [EKS](#9-eks)).
 - A **separate kubeconfig file per cluster** (`KUBECONFIG=...`) makes it
   impossible to hit the wrong cluster by default. software-factory's kind
   cluster uses one.
@@ -693,6 +694,8 @@ written in **CEL** run inside the API server, with no webhook to host. It fills
 RBAC's gaps, such as "this ServiceAccount may only write objects named
 `factory-*`". A policy says what to check; a **binding** says where it applies
 and what to do on failure (`Deny`, `Warn`, `Audit`).
+Admission webhooks, the older and more flexible way, are
+[topic 7](#7-admission-webhooks).
 
 ### Code
 The software-factory operator's Role (generated from markers) and its binding:
@@ -766,7 +769,186 @@ kubectl auth whoami                                      # your own username and
 
 ---
 
-## 7. kind
+## 7. Admission webhooks
+
+### Concepts
+**Admission control** is the last gate before the API server stores an
+object (see [topic 6](#6-kubernetes-rbac-and-admission)). It runs only for
+writes (create, update, delete, connect), never for reads. It runs in two
+phases:
+
+```
+                   ┌───────────── mutating admission ─────────────┐                ┌──────────── validating admission ────────────┐
+request ─► RBAC ─► │ mutating webhooks, MutatingAdmissionPolicy    │ ─► schema   ─► │ ValidatingAdmissionPolicy, validating webhooks│ ─► etcd
+                   │ (may change the object; run one after another)│    + CRD CEL   │ (may only allow/deny; run in parallel)        │
+                   └───────────────────────────────────────────────┘                └───────────────────────────────────────────────┘
+```
+
+Mutation comes first, so validators see the final object. One "deny"
+anywhere rejects the request.
+
+**A validating admission webhook** is an HTTPS endpoint you run, usually a
+Service in the cluster. A **ValidatingWebhookConfiguration** tells the API
+server which requests to send to it:
+
+```mermaid
+sequenceDiagram
+  participant C as kubectl / controller
+  participant A as API server
+  participant W as Webhook (your Service)
+  C->>A: CREATE FactoryRepo
+  A->>A: authn, RBAC, mutation, schema
+  A->>W: POST AdmissionReview (request: user, operation, object, oldObject)
+  W-->>A: AdmissionReview (response: allowed, message, warnings)
+  alt allowed
+    A->>A: store in etcd
+    A-->>C: 201 Created (+ warnings)
+  else denied
+    A-->>C: 403/422 with the webhook's message
+  end
+```
+
+Key fields of a webhook entry:
+
+| Field | Means |
+|---|---|
+| `rules` | Which API groups, resources and operations to send |
+| `namespaceSelector`, `objectSelector` | Narrow it by labels, e.g. skip `kube-system` |
+| `matchConditions` | CEL filters run in the API server before calling out (cheap) |
+| `clientConfig` | The Service (or URL) and `caBundle`, the CA that signed the webhook's TLS certificate |
+| `failurePolicy` | `Fail` (reject if the webhook is down or times out) or `Ignore` (let it through) |
+| `timeoutSeconds` | 1–30, default 10. The request waits this long |
+| `sideEffects` | `None` or `NoneOnDryRun`; required, so `--dry-run=server` is safe |
+| `admissionReviewVersions` | `[v1]` |
+
+**Things that bite:**
+- **TLS is mandatory.** The API server only calls HTTPS, and checks the
+  certificate against `caBundle`. Most setups use **cert-manager**, which
+  issues the certificate and injects the CA into the configuration.
+- **A down webhook with `failurePolicy: Fail` blocks every matching write.**
+  This includes the webhook's own Deployment if it matches its own pods, which
+  can lock you out. Exclude system and the webhook's own namespaces.
+- **Latency adds up.** Every matching write waits for the call.
+- **The webhook sees the object, not the intent.** It gets
+  `oldObject` and `object` and must work out what changed. It also sees
+  `dryRun`, and must not act on dry runs.
+- **Validating webhooks must be side-effect free.** Another validator can
+  still reject the request after yours allowed it.
+
+**Webhook or ValidatingAdmissionPolicy?**
+
+| | ValidatingAdmissionPolicy (VAP) | Validating webhook |
+|---|---|---|
+| Runs | Inside the API server | Your server, over HTTPS |
+| Language | CEL expressions | Any (Go, Python, OPA…) |
+| Can look up other objects | Only via `paramKind` params | Yes, anything (API, GitHub…) |
+| Ops cost | None: no pods, no TLS, no outage risk | Deployment, certificates, HA |
+| Good for | Field and name rules, "who may write what" | Checks that need outside data or real code |
+
+Prefer a VAP (or CRD validation markers) when CEL can say it; reach for a
+webhook only when it can't. Tools such as **OPA Gatekeeper** and
+**Kyverno** are validating (and mutating) webhooks with their own policy
+languages.
+
+**Other webhooks in Kubernetes:**
+
+| Webhook | Called when | Typical use |
+|---|---|---|
+| **Mutating admission webhook** (`MutatingWebhookConfiguration`) | Before validation, on writes | Defaults, sidecar injection (Istio), adding labels. Returns a JSON patch. Can run again (`reinvocationPolicy: IfNeeded`) if a later mutator changes the object |
+| **MutatingAdmissionPolicy** | Same phase, but in the API server | The CEL counterpart of a mutating webhook (newer than VAP; check it's enabled in your Kubernetes version) |
+| **CRD conversion webhook** (`spec.conversion.strategy: Webhook`) | Reading or writing a CRD in a version other than the stored one | Converting `v1alpha1` ↔ `v1` when fields change shape. Kubebuilder scaffolds it with `--conversion` |
+| **Authentication webhook** (`TokenReview`) | Every request with a bearer token the API server can't verify itself | Mapping external tokens to users. EKS's IAM authentication works this way |
+| **Authorization webhook** (`SubjectAccessReview`) | After authentication, alongside RBAC | Central policy engines. Configured by API server flags, so not available on managed control planes |
+| **Audit webhook backend** | After requests, in batches | Sending the audit log to an external system |
+
+Only the admission and conversion webhooks are Kubernetes objects you can
+create with `kubectl`; the authentication, authorization and audit webhooks
+are API server flags, which managed services such as EKS set for you.
+
+### Code
+software-factory uses a VAP, not a webhook: its rule (the operator may only
+write objects named `factory-*`) fits in one CEL expression (topic 6). The
+dev kind cluster has no admission webhooks at all, only VAPs:
+
+```bash
+kubectl get validatingwebhookconfigurations,mutatingwebhookconfigurations
+kubectl get validatingadmissionpolicies
+# factory-operator-names (ours) and sandboxconfig-assets (from the kagent stack)
+```
+
+For comparison, the same kind of rule as a webhook. The configuration, with
+cert-manager injecting the CA:
+
+```yaml
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingWebhookConfiguration
+metadata:
+  name: factory-validator
+  annotations:
+    cert-manager.io/inject-ca-from: factory-system/factory-webhook-cert   # fills caBundle
+webhooks:
+  - name: vfactoryrepo.factory.bryanesmith.github.io
+    rules:
+      - apiGroups: [factory.bryanesmith.github.io]
+        apiVersions: [v1alpha1]
+        operations: [CREATE, UPDATE]
+        resources: [factoryrepos]
+    clientConfig:
+      service: {name: factory-webhook, namespace: factory-system, path: /validate-factoryrepo, port: 443}
+    failurePolicy: Fail
+    timeoutSeconds: 5
+    sideEffects: None
+    admissionReviewVersions: [v1]
+```
+
+What goes over the wire (trimmed):
+
+```json
+// request from the API server
+{"apiVersion": "admission.k8s.io/v1", "kind": "AdmissionReview",
+ "request": {"uid": "705ab4f5-…", "operation": "CREATE",
+             "resource": {"group": "factory.bryanesmith.github.io", "version": "v1alpha1", "resource": "factoryrepos"},
+             "userInfo": {"username": "kubernetes-admin"},
+             "object": {"spec": {"repo": "owner/my-app", "maxConcurrentRuns": 0}},
+             "dryRun": false}}
+
+// response: echo the uid, allow or deny
+{"apiVersion": "admission.k8s.io/v1", "kind": "AdmissionReview",
+ "response": {"uid": "705ab4f5-…", "allowed": false,
+              "status": {"code": 422, "message": "maxConcurrentRuns must be at least 1"}}}
+```
+
+In Go, controller-runtime handles TLS, decoding and the response; you write a
+typed validator (`kubebuilder create webhook --programmatic-validation`
+scaffolds this):
+
+```go
+type FactoryRepoValidator struct{}
+
+func (FactoryRepoValidator) ValidateCreate(ctx context.Context, r *v1alpha1.FactoryRepo) (admission.Warnings, error) {
+	if r.Spec.MaxConcurrentRuns < 1 {
+		return nil, errors.New("maxConcurrentRuns must be at least 1")
+	}
+	return nil, nil
+}
+// ValidateUpdate(ctx, oldObj, newObj) and ValidateDelete(ctx, obj) follow the same shape.
+
+// In main.go: serves /validate-… on the manager's webhook server (port 9443).
+err := ctrl.NewWebhookManagedBy(mgr, &v1alpha1.FactoryRepo{}).
+	WithValidator(FactoryRepoValidator{}).
+	Complete()
+```
+
+Debugging:
+
+```bash
+kubectl apply --dry-run=server -f repo.yaml   # runs admission without storing
+kubectl get events -A | grep -i webhook       # "failed calling webhook …" = TLS, DNS or timeout
+```
+
+---
+
+## 8. kind
 
 ### Concepts
 **kind** (Kubernetes IN Docker) runs a Kubernetes cluster where each **node is
@@ -839,7 +1021,7 @@ nodes:
 
 ---
 
-## 8. EKS
+## 9. EKS
 
 ### Concepts
 **Amazon EKS** runs the Kubernetes control plane for you. You run the nodes
@@ -950,7 +1132,7 @@ kubectl --context kagent-lab get storageclass          # ebs-csi-default-sc (def
 
 ---
 
-## 9. Helm
+## 10. Helm
 
 ### Concepts
 **Helm** packages Kubernetes manifests as **charts** and installs them as
@@ -1042,7 +1224,7 @@ helm rollback factory 3 -n factory-system
 
 ---
 
-## 10. How operators work
+## 11. How operators work
 
 ### Concepts
 An **operator** extends Kubernetes with your own resource types and a
@@ -1187,7 +1369,7 @@ if err := r.Create(ctx, run); err != nil && !apierrors.IsAlreadyExists(err) {
 
 ---
 
-## 11. Kubebuilder and controller-runtime
+## 12. Kubebuilder and controller-runtime
 
 ### Concepts
 **controller-runtime** is the Go library for writing controllers.
@@ -1303,7 +1485,7 @@ It("creates a Pending run for each labeled issue", func() {
 
 ---
 
-## 12. GitHub Apps
+## 13. GitHub Apps
 
 ### Concepts
 A **GitHub App** is an identity for software, separate from any person. You
@@ -1396,12 +1578,12 @@ git -c http.https://github.com/.extraHeader="Authorization: Basic $(printf 'x-ac
 
 ---
 
-## 13. kagent
+## 14. kagent
 
 ### Concepts
 **kagent** runs AI agents on Kubernetes. You describe agents as Kubernetes
 resources; kagent runs each conversation in a sandbox (through
-[Agent Substrate](#14-agent-substrate)) and exposes it through an API, the
+[Agent Substrate](#15-agent-substrate)) and exposes it through an API, the
 **A2A** protocol, a UI and a CLI.
 
 ```
@@ -1457,7 +1639,7 @@ and the session persists until it's deleted.
 Agent Substrate with Helm into the **current kube context** (there's no
 `--context` flag), creates the `kagent-anthropic` Secret from
 `ANTHROPIC_API_KEY`, a ModelConfig, Harnesses and a WorkerPool. kagent 1.0
-needs Kubernetes 1.37 (see [Agent Substrate](#14-agent-substrate)).
+needs Kubernetes 1.37 (see [Agent Substrate](#15-agent-substrate)).
 `--dry-run` writes the Helm commands and values instead, so you can render
 and review them first.
 
@@ -1527,7 +1709,7 @@ kubectl explain agent.spec --recursive
 
 ---
 
-## 14. Agent Substrate
+## 15. Agent Substrate
 
 ### Concepts
 **Agent Substrate** (namespace `ate-system`, API group `ate.dev`) is the
@@ -1650,7 +1832,7 @@ kagent agent session get <id> -o json                    # state, e.g. RUNTIME_S
 
 ---
 
-## 15. A2A
+## 16. A2A
 
 ### Concepts
 **A2A (Agent2Agent)** is an open protocol for talking to agents: a client
