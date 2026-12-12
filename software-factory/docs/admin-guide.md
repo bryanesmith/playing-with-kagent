@@ -322,9 +322,12 @@ kubectl -n kagent describe factoryrepo my-app   # conditions and events
 kubectl -n kagent get factoryrepo my-app -o jsonpath='{.status.conditions[?(@.type=="Ready")].message}'
 ```
 
-The operator checks each repo's setup every `pollInterval`, and right away
-when its spec changes. `Ready=False` shows the first problem found, in this
-order:
+Every `pollInterval`, and right away when its spec changes, the operator
+checks each repo's setup, then lists its open issues with the label.
+`LAST POLL` is the last successful list. Unchanged lists cost no GitHub rate
+limit (the operator sends the last ETag). `Ready=False` shows the first
+problem found, in this order; a failed list shows `AuthFailed` or
+`GitHubUnavailable`:
 
 | `Ready=False` reason | Fix |
 |---|---|

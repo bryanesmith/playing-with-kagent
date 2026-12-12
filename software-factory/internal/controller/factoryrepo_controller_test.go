@@ -25,6 +25,11 @@ type fakeGitHub struct {
 	autoMerge    bool
 	approvals    int
 	err          error // returned by every call
+
+	issues    []githubapp.Issue
+	etag      string // served with the issue list; empty: no ETag
+	listErr   error
+	sentETags []string // ETags the client sent, one per list call
 }
 
 var _ githubapp.Client = (*fakeGitHub)(nil)
@@ -49,8 +54,15 @@ func (f *fakeGitHub) LabelExists(_ context.Context, _, label string) (bool, erro
 	return !f.noLabels[label], f.err
 }
 
-func (f *fakeGitHub) ListLabeledIssues(context.Context, string, string, string) ([]githubapp.Issue, string, error) {
-	return nil, "", f.err
+func (f *fakeGitHub) ListLabeledIssues(_ context.Context, _, _, etag string) ([]githubapp.Issue, string, error) {
+	f.sentETags = append(f.sentETags, etag)
+	if f.err != nil || f.listErr != nil {
+		return nil, "", errors.Join(f.err, f.listErr)
+	}
+	if etag != "" && etag == f.etag {
+		return nil, etag, githubapp.ErrNotModified
+	}
+	return f.issues, f.etag, nil
 }
 
 var _ = Describe("FactoryRepo Controller", func() {
@@ -115,6 +127,64 @@ var _ = Describe("FactoryRepo Controller", func() {
 
 		_, ready = reconcileWith(&fakeGitHub{})
 		Expect(ready.Status).To(Equal(metav1.ConditionTrue))
+	})
+
+	Describe("polling", func() {
+		getRepo := func() *factoryv1alpha1.FactoryRepo {
+			repo := &factoryv1alpha1.FactoryRepo{}
+			Expect(k8sClient.Get(ctx, name, repo)).To(Succeed())
+			return repo
+		}
+
+		It("polls a Ready repo and sets lastPollTime", func() {
+			gh := &fakeGitHub{}
+			_, ready := reconcileWith(gh)
+			Expect(ready.Status).To(Equal(metav1.ConditionTrue))
+			Expect(gh.sentETags).To(HaveLen(1))
+			Expect(getRepo().Status.LastPollTime).NotTo(BeNil())
+		})
+
+		It("doesn't poll a repo that isn't Ready", func() {
+			gh := &fakeGitHub{notInstalled: true}
+			reconcileWith(gh)
+			Expect(gh.sentETags).To(BeEmpty())
+			Expect(getRepo().Status.LastPollTime).To(BeNil())
+		})
+
+		It("reports a failed poll as not Ready", func() {
+			_, ready := reconcileWith(&fakeGitHub{listErr: errors.New("502 Bad Gateway")})
+			Expect(ready.Status).To(Equal(metav1.ConditionFalse))
+			Expect(ready.Reason).To(Equal(factoryv1alpha1.ReasonGitHubUnavailable))
+			Expect(getRepo().Status.LastPollTime).To(BeNil())
+		})
+
+		It("sends the last ETag and reuses the last list when unchanged", func() {
+			issues := []githubapp.Issue{{Number: 7, Title: "Add a flag"}}
+			gh := &fakeGitHub{issues: issues, etag: `"v1"`}
+			r := &FactoryRepoReconciler{Client: k8sClient, Scheme: k8sClient.Scheme(), GitHub: gh}
+			spec := &getRepo().Spec
+
+			got, err := r.poll(ctx, name, spec)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(got).To(Equal(issues))
+
+			got, err = r.poll(ctx, name, spec)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(got).To(Equal(issues))
+			Expect(gh.sentETags).To(Equal([]string{"", `"v1"`}))
+
+			By("starting over when the label changes")
+			spec.Label = "other"
+			_, err = r.poll(ctx, name, spec)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(gh.sentETags[2]).To(BeEmpty())
+
+			By("forgetting a deleted repo")
+			r.forgetPoll(name)
+			_, err = r.poll(ctx, name, spec)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(gh.sentETags[3]).To(BeEmpty())
+		})
 	})
 
 	It("ignores a deleted FactoryRepo", func() {

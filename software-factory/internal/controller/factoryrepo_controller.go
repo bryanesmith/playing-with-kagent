@@ -4,12 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -24,12 +27,24 @@ import (
 const NeedsHumanLabel = "needs-human"
 
 // FactoryRepoReconciler checks each FactoryRepo's GitHub setup every
-// PollInterval and reports it in the Ready condition.
+// PollInterval, reports it in the Ready condition, and polls the repo's
+// labeled issues.
 type FactoryRepoReconciler struct {
 	client.Client
 	Scheme       *runtime.Scheme
 	GitHub       githubapp.Client
 	PollInterval time.Duration
+
+	mu    sync.Mutex
+	polls map[types.NamespacedName]lastPoll
+}
+
+// lastPoll is a repo's last issue list, kept in memory. After a restart the
+// first poll fetches the full list.
+type lastPoll struct {
+	label  string // the label the list is for
+	etag   string
+	issues []githubapp.Issue
 }
 
 // +kubebuilder:rbac:groups=factory.bryanesmith.github.io,resources=factoryrepos,verbs=get;list;watch;create;update;patch;delete,namespace=kagent
@@ -42,18 +57,32 @@ func (r *FactoryRepoReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 
 	var repo factoryv1alpha1.FactoryRepo
 	if err := r.Get(ctx, req.NamespacedName, &repo); err != nil {
+		if apierrors.IsNotFound(err) {
+			r.forgetPoll(req.NamespacedName)
+		}
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
+	before := repo.Status.DeepCopy()
 
 	ready := r.checkSetup(ctx, &repo.Spec)
+	if ready.Status == metav1.ConditionTrue {
+		issues, err := r.poll(ctx, req.NamespacedName, &repo.Spec)
+		if err != nil {
+			ready = notReadyFromError(err)
+		} else {
+			now := metav1.Now()
+			repo.Status.LastPollTime = &now
+			log.V(1).Info("Polled", "issues", len(issues))
+		}
+	}
 	ready.ObservedGeneration = repo.Generation
-
-	before := repo.Status.DeepCopy()
-	meta.SetStatusCondition(&repo.Status.Conditions, ready)
+	readyChanged := meta.SetStatusCondition(&repo.Status.Conditions, ready)
 	if !equality.Semantic.DeepEqual(before, &repo.Status) {
 		if err := r.Status().Update(ctx, &repo); err != nil {
 			return ctrl.Result{}, err
 		}
+	}
+	if readyChanged {
 		log.Info("Ready changed", "status", ready.Status, "reason", ready.Reason, "message", ready.Message)
 	}
 	return ctrl.Result{RequeueAfter: r.PollInterval}, nil
@@ -62,20 +91,9 @@ func (r *FactoryRepoReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 // checkSetup returns the Ready condition: True, or False with the first
 // problem found.
 func (r *FactoryRepoReconciler) checkSetup(ctx context.Context, spec *factoryv1alpha1.FactoryRepoSpec) metav1.Condition {
-	notReady := func(reason, format string, args ...any) metav1.Condition {
-		return metav1.Condition{Type: factoryv1alpha1.ConditionReady, Status: metav1.ConditionFalse,
-			Reason: reason, Message: fmt.Sprintf(format, args...)}
-	}
-	failed := func(err error) metav1.Condition {
-		if errors.Is(err, githubapp.ErrAuth) {
-			return notReady(factoryv1alpha1.ReasonAuthFailed, "%v", err)
-		}
-		return notReady(factoryv1alpha1.ReasonGitHubUnavailable, "%v", err)
-	}
-
 	installed, err := r.GitHub.Installed(ctx, spec.Repo)
 	if err != nil {
-		return failed(err)
+		return notReadyFromError(err)
 	}
 	if !installed {
 		return notReady(factoryv1alpha1.ReasonAppNotInstalled, "The GitHub App is not installed on %s", spec.Repo)
@@ -83,7 +101,7 @@ func (r *FactoryRepoReconciler) checkSetup(ctx context.Context, spec *factoryv1a
 
 	ok, err := r.GitHub.BranchExists(ctx, spec.Repo, spec.BaseBranch)
 	if err != nil {
-		return failed(err)
+		return notReadyFromError(err)
 	}
 	if !ok {
 		return notReady(factoryv1alpha1.ReasonBaseBranchNotFound, "Branch %q not found", spec.BaseBranch)
@@ -92,7 +110,7 @@ func (r *FactoryRepoReconciler) checkSetup(ctx context.Context, spec *factoryv1a
 	for _, label := range []string{spec.Label, NeedsHumanLabel} {
 		ok, err := r.GitHub.LabelExists(ctx, spec.Repo, label)
 		if err != nil {
-			return failed(err)
+			return notReadyFromError(err)
 		}
 		if !ok {
 			return notReady(factoryv1alpha1.ReasonLabelMissing, "Label %q not found", label)
@@ -101,12 +119,12 @@ func (r *FactoryRepoReconciler) checkSetup(ctx context.Context, spec *factoryv1a
 
 	settings, err := r.GitHub.Repository(ctx, spec.Repo)
 	if err != nil {
-		return failed(err)
+		return notReadyFromError(err)
 	}
 	if settings.AllowAutoMerge {
 		approvals, err := r.GitHub.RequiredApprovals(ctx, spec.Repo, spec.BaseBranch)
 		if err != nil {
-			return failed(err)
+			return notReadyFromError(err)
 		}
 		if approvals < 1 {
 			return notReady(factoryv1alpha1.ReasonApprovalNotRequired,
@@ -116,6 +134,53 @@ func (r *FactoryRepoReconciler) checkSetup(ctx context.Context, spec *factoryv1a
 
 	return metav1.Condition{Type: factoryv1alpha1.ConditionReady, Status: metav1.ConditionTrue,
 		Reason: factoryv1alpha1.ReasonSetUp, Message: "The repo is set up"}
+}
+
+// poll returns the repo's open issues with its label. It sends the last
+// ETag, so an unchanged list costs no rate limit and reuses the last result.
+func (r *FactoryRepoReconciler) poll(ctx context.Context, key types.NamespacedName,
+	spec *factoryv1alpha1.FactoryRepoSpec) ([]githubapp.Issue, error) {
+	r.mu.Lock()
+	last, ok := r.polls[key]
+	r.mu.Unlock()
+	if !ok || last.label != spec.Label {
+		last = lastPoll{label: spec.Label}
+	}
+
+	issues, etag, err := r.GitHub.ListLabeledIssues(ctx, spec.Repo, spec.Label, last.etag)
+	if errors.Is(err, githubapp.ErrNotModified) {
+		return last.issues, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	r.mu.Lock()
+	if r.polls == nil {
+		r.polls = map[types.NamespacedName]lastPoll{}
+	}
+	r.polls[key] = lastPoll{label: spec.Label, etag: etag, issues: issues}
+	r.mu.Unlock()
+	return issues, nil
+}
+
+func (r *FactoryRepoReconciler) forgetPoll(key types.NamespacedName) {
+	r.mu.Lock()
+	delete(r.polls, key)
+	r.mu.Unlock()
+}
+
+func notReady(reason, format string, args ...any) metav1.Condition {
+	return metav1.Condition{Type: factoryv1alpha1.ConditionReady, Status: metav1.ConditionFalse,
+		Reason: reason, Message: fmt.Sprintf(format, args...)}
+}
+
+// notReadyFromError turns a GitHub error into a Ready=False condition.
+func notReadyFromError(err error) metav1.Condition {
+	if errors.Is(err, githubapp.ErrAuth) {
+		return notReady(factoryv1alpha1.ReasonAuthFailed, "%v", err)
+	}
+	return notReady(factoryv1alpha1.ReasonGitHubUnavailable, "%v", err)
 }
 
 // SetupWithManager sets up the controller with the Manager. Status updates

@@ -16,7 +16,8 @@ The guides describe the full design. What works so far:
 | FactoryRepo and FactoryRun CRDs, with validation | ✅ |
 | GitHub App authentication, one token per repo | ✅ |
 | Repo setup checks (`Ready` condition) | ✅ |
-| Polling labeled issues, creating and cancelling FactoryRuns | Not yet |
+| Polling labeled issues | ✅ |
+| Creating and cancelling FactoryRuns | Not yet |
 | Agent runs (kagent resources, egress, `factory-anthropic`) | Not yet |
 | Pull requests, CI, retries, comments, auto-merge | Not yet |
 
