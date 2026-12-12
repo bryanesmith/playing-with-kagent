@@ -73,6 +73,7 @@ func (r *FactoryRepoReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	before := repo.Status.DeepCopy()
 
 	var issues []githubapp.Issue
+	polled := false
 	ready := r.checkSetup(ctx, &repo.Spec)
 	if ready.Status == metav1.ConditionTrue {
 		var err error
@@ -80,12 +81,13 @@ func (r *FactoryRepoReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		if err != nil {
 			ready = notReadyFromError(err)
 		} else {
+			polled = true
 			now := metav1.Now()
 			repo.Status.LastPollTime = &now
 			log.V(1).Info("Polled", "issues", len(issues))
 		}
 	}
-	active, err := r.syncRuns(ctx, &repo, issues)
+	active, err := r.syncRuns(ctx, &repo, issues, polled)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -179,10 +181,14 @@ func (r *FactoryRepoReconciler) poll(ctx context.Context, key types.NamespacedNa
 	return issues, nil
 }
 
-// syncRuns creates a Pending FactoryRun for each issue that doesn't have one
-// yet, and returns how many of the repo's runs hold a slot.
+// syncRuns matches the repo's runs to its labeled issues, and returns how many
+// runs hold a slot. If polled is false, issues is unknown, so it only counts.
+//   - An issue without a run gets a new Pending run.
+//   - A run whose issue is no longer labeled (or is closed) is cancelled,
+//     except in InReview: the pull request decides those.
+//   - A run cancelled that way restarts when its issue is labeled again.
 func (r *FactoryRepoReconciler) syncRuns(ctx context.Context, repo *factoryv1alpha1.FactoryRepo,
-	issues []githubapp.Issue) (int32, error) {
+	issues []githubapp.Issue, polled bool) (int32, error) {
 	log := logf.FromContext(ctx)
 
 	var runs factoryv1alpha1.FactoryRunList
@@ -191,26 +197,38 @@ func (r *FactoryRepoReconciler) syncRuns(ctx context.Context, repo *factoryv1alp
 		return 0, fmt.Errorf("list runs: %w", err)
 	}
 
+	labeled := map[int32]bool{}
+	for _, issue := range issues {
+		if issue.Number >= 1 && issue.Number <= math.MaxInt32 {
+			labeled[int32(issue.Number)] = true
+		}
+	}
+
 	hasRun := map[int32]bool{}
 	var active int32
 	for i := range runs.Items {
 		run := &runs.Items[i]
 		hasRun[run.Spec.Issue] = true
-		if run.Status.Phase == "" {
-			if err := r.setPending(ctx, run); err != nil {
-				return 0, err
-			}
+		var err error
+		switch {
+		case run.Status.Phase == "":
+			err = r.setPending(ctx, run)
+		case polled && !labeled[run.Spec.Issue] && cancellable(run.Status.Phase):
+			err = r.cancel(ctx, run)
+			log.Info("Cancelled run", "run", run.Name, "issue", run.Spec.Issue)
+		case polled && labeled[run.Spec.Issue] && cancelledUnlabeled(run):
+			err = r.setPending(ctx, run)
+			log.Info("Restarted run", "run", run.Name, "issue", run.Spec.Issue)
+		}
+		if err != nil {
+			return 0, err
 		}
 		if holdsSlot(run.Status.Phase) {
 			active++
 		}
 	}
 
-	for _, issue := range issues {
-		if issue.Number < 1 || issue.Number > math.MaxInt32 {
-			continue
-		}
-		number := int32(issue.Number)
+	for number := range labeled {
 		if hasRun[number] {
 			continue
 		}
@@ -239,13 +257,47 @@ func (r *FactoryRepoReconciler) syncRuns(ctx context.Context, repo *factoryv1alp
 	return active, nil
 }
 
-// setPending sets a new run's phase. Status can't be set on create.
+// setPending starts a run over: its status becomes just phase Pending.
+// Status can't be set on create.
 func (r *FactoryRepoReconciler) setPending(ctx context.Context, run *factoryv1alpha1.FactoryRun) error {
-	run.Status.Phase = factoryv1alpha1.PhasePending
+	run.Status = factoryv1alpha1.FactoryRunStatus{Phase: factoryv1alpha1.PhasePending}
 	if err := r.Status().Update(ctx, run); err != nil {
 		return fmt.Errorf("set run %s Pending: %w", run.Name, err)
 	}
 	return nil
+}
+
+// cancel moves a run to Cancelled because its issue lost the label or closed.
+func (r *FactoryRepoReconciler) cancel(ctx context.Context, run *factoryv1alpha1.FactoryRun) error {
+	run.Status.Phase = factoryv1alpha1.PhaseCancelled
+	meta.SetStatusCondition(&run.Status.Conditions, metav1.Condition{
+		Type: factoryv1alpha1.ConditionCancelled, Status: metav1.ConditionTrue,
+		Reason:  factoryv1alpha1.ReasonNotLabeled,
+		Message: fmt.Sprintf("Issue #%d is closed or no longer labeled", run.Spec.Issue),
+	})
+	if err := r.Status().Update(ctx, run); err != nil {
+		return fmt.Errorf("cancel run %s: %w", run.Name, err)
+	}
+	return nil
+}
+
+// cancellable reports whether losing the label cancels a run in this phase.
+func cancellable(phase factoryv1alpha1.Phase) bool {
+	switch phase {
+	case factoryv1alpha1.PhasePending, factoryv1alpha1.PhaseCoding,
+		factoryv1alpha1.PhaseAwaitingCI, factoryv1alpha1.PhaseNeedsHuman:
+		return true
+	}
+	return false
+}
+
+// cancelledUnlabeled reports whether a run was cancelled because its issue
+// lost the label. Only those restart when it's labeled again; a run cancelled
+// for another reason (e.g. its pull request was closed) stays cancelled.
+func cancelledUnlabeled(run *factoryv1alpha1.FactoryRun) bool {
+	c := meta.FindStatusCondition(run.Status.Conditions, factoryv1alpha1.ConditionCancelled)
+	return run.Status.Phase == factoryv1alpha1.PhaseCancelled && c != nil &&
+		c.Reason == factoryv1alpha1.ReasonNotLabeled
 }
 
 // holdsSlot reports whether a run in this phase counts toward

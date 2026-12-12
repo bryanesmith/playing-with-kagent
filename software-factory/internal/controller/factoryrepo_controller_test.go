@@ -203,18 +203,32 @@ var _ = Describe("FactoryRepo Controller", func() {
 			Expect(k8sClient.Get(ctx, name, repo)).To(Succeed())
 			return repo.Status.ActiveRuns
 		}
-		// addRun creates a run for the repo in the given phase.
-		addRun := func(issue int32, phase factoryv1alpha1.Phase) {
+		runName := func(issue int32) string { return fmt.Sprintf("%s-%d", name.Name, issue) }
+		getRun := func(issue int32) *factoryv1alpha1.FactoryRun {
+			run := &factoryv1alpha1.FactoryRun{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: runName(issue)}, run)).To(Succeed())
+			return run
+		}
+		// addRunWith creates a run for the repo with the given status.
+		addRunWith := func(issue int32, status factoryv1alpha1.FactoryRunStatus) {
 			run := &factoryv1alpha1.FactoryRun{
-				ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("%s-%d", name.Name, issue), Namespace: namespace,
+				ObjectMeta: metav1.ObjectMeta{Name: runName(issue), Namespace: namespace,
 					Labels: map[string]string{RepoLabel: name.Name}},
 				Spec: factoryv1alpha1.FactoryRunSpec{RepoRef: name.Name, Issue: issue},
 			}
 			Expect(k8sClient.Create(ctx, run)).To(Succeed())
-			if phase != "" {
-				run.Status.Phase = phase
+			if status.Phase != "" {
+				run.Status = status
 				Expect(k8sClient.Status().Update(ctx, run)).To(Succeed())
 			}
+		}
+		addRun := func(issue int32, phase factoryv1alpha1.Phase) {
+			addRunWith(issue, factoryv1alpha1.FactoryRunStatus{Phase: phase})
+		}
+		cancelled := func(reason string) factoryv1alpha1.FactoryRunStatus {
+			return factoryv1alpha1.FactoryRunStatus{Phase: factoryv1alpha1.PhaseCancelled, Attempt: 2,
+				Conditions: []metav1.Condition{{Type: factoryv1alpha1.ConditionCancelled, Status: metav1.ConditionTrue,
+					Reason: reason, Message: "cancelled", LastTransitionTime: metav1.Now()}}}
 		}
 
 		It("creates a Pending run for each labeled issue", func() {
@@ -250,6 +264,51 @@ var _ = Describe("FactoryRepo Controller", func() {
 			addRun(7, "")
 			reconcileWith(&fakeGitHub{})
 			Expect(listRuns()[0].Status.Phase).To(Equal(factoryv1alpha1.PhasePending))
+		})
+
+		It("cancels runs whose issue is no longer labeled, except InReview", func() {
+			addRun(1, factoryv1alpha1.PhasePending)
+			addRun(2, factoryv1alpha1.PhaseCoding)
+			addRun(3, factoryv1alpha1.PhaseAwaitingCI)
+			addRun(4, factoryv1alpha1.PhaseNeedsHuman)
+			addRun(5, factoryv1alpha1.PhaseInReview)
+			addRun(6, factoryv1alpha1.PhaseDone)
+			addRun(7, factoryv1alpha1.PhaseCoding) // still labeled
+
+			reconcileWith(&fakeGitHub{issues: []githubapp.Issue{{Number: 7}}})
+
+			for _, issue := range []int32{1, 2, 3, 4} {
+				run := getRun(issue)
+				Expect(run.Status.Phase).To(Equal(factoryv1alpha1.PhaseCancelled), "issue %d", issue)
+				c := meta.FindStatusCondition(run.Status.Conditions, factoryv1alpha1.ConditionCancelled)
+				Expect(c).NotTo(BeNil())
+				Expect(c.Reason).To(Equal(factoryv1alpha1.ReasonNotLabeled))
+			}
+			Expect(getRun(5).Status.Phase).To(Equal(factoryv1alpha1.PhaseInReview))
+			Expect(getRun(6).Status.Phase).To(Equal(factoryv1alpha1.PhaseDone))
+			Expect(getRun(7).Status.Phase).To(Equal(factoryv1alpha1.PhaseCoding))
+			Expect(activeRuns()).To(Equal(int32(1)))
+		})
+
+		It("doesn't cancel runs when the poll fails", func() {
+			addRun(1, factoryv1alpha1.PhaseCoding)
+			reconcileWith(&fakeGitHub{listErr: errors.New("502 Bad Gateway")})
+			Expect(getRun(1).Status.Phase).To(Equal(factoryv1alpha1.PhaseCoding))
+		})
+
+		It("restarts a run cancelled as NotLabeled when its issue is labeled again", func() {
+			addRunWith(1, cancelled(factoryv1alpha1.ReasonNotLabeled))
+			reconcileWith(&fakeGitHub{issues: []githubapp.Issue{{Number: 1}}})
+			run := getRun(1)
+			Expect(run.Status.Phase).To(Equal(factoryv1alpha1.PhasePending))
+			Expect(run.Status.Attempt).To(BeZero())
+			Expect(run.Status.Conditions).To(BeEmpty())
+		})
+
+		It("doesn't restart a run cancelled for another reason", func() {
+			addRunWith(1, cancelled("PullRequestClosed"))
+			reconcileWith(&fakeGitHub{issues: []githubapp.Issue{{Number: 1}}})
+			Expect(getRun(1).Status.Phase).To(Equal(factoryv1alpha1.PhaseCancelled))
 		})
 
 		It("counts runs that hold a slot in activeRuns", func() {

@@ -41,6 +41,13 @@ const (
 	PhaseCancelled Phase = "Cancelled"
 )
 
+// ConditionCancelled is True when a run is Cancelled; its reason says why.
+const ConditionCancelled = "Cancelled"
+
+// ReasonNotLabeled: the issue was closed or lost the label. Labeling it
+// again restarts the run.
+const ReasonNotLabeled = "NotLabeled"
+
 // FactoryRunStatus is the observed state of a FactoryRun.
 type FactoryRunStatus struct {
 	// phase is where the run is in its lifecycle.

@@ -240,7 +240,7 @@ status:
 | `InReview` | Checks passed; waiting for a human approval and merge |
 | `Done` | The PR merged |
 | `NeedsHuman` | The condition says why: `Blocked` (the agent asked a question) or `GaveUp` (`maxAttempts` failed attempts) |
-| `Cancelled` | The `factory` label was removed, or the PR was closed without merging |
+| `Cancelled` | The `Cancelled` condition says why: `NotLabeled` (the issue was closed or lost the label, before `InReview`) or the PR was closed without merging. Labeling the issue again restarts a `NotLabeled` run as `Pending` |
 
 `spec` can't be changed after creation; `spec.repo` of a FactoryRepo can't
 either.
@@ -372,7 +372,8 @@ kubectl -n kagent get factoryruns | grep -vE 'Done|Cancelled'              # in 
 | Action | How |
 |---|---|
 | Retry | `kubectl -n kagent annotate factoryrun my-app-42 factory.bryanesmith.github.io/retry=now` |
-| Cancel | Remove the `factory` label from the issue |
+| Cancel | Remove the `factory` label from the issue; in `InReview`, close the PR |
+| Start over | Remove the label, wait one `pollInterval`, add it again |
 
 ## Configuration
 | What | Where | How |
