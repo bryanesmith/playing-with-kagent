@@ -11,6 +11,9 @@ resources:
   limits:
     memory: 128Mi
 
+# How often each FactoryRepo checks its setup and polls for labeled issues.
+pollInterval: 60s
+
 githubApp:
   # The GitHub App's ID (required).
   id: ""

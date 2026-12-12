@@ -36,6 +36,20 @@ type FactoryRepoSpec struct {
 	MaxConcurrentRuns int32 `json:"maxConcurrentRuns,omitempty"`
 }
 
+// ConditionReady is True when the repo is set up for the factory.
+const ConditionReady = "Ready"
+
+// Reasons for the Ready condition.
+const (
+	ReasonSetUp               = "SetUp"
+	ReasonAppNotInstalled     = "AppNotInstalled"
+	ReasonBaseBranchNotFound  = "BaseBranchNotFound"
+	ReasonLabelMissing        = "LabelMissing"
+	ReasonApprovalNotRequired = "ApprovalNotRequired"
+	ReasonAuthFailed          = "AuthFailed"
+	ReasonGitHubUnavailable   = "GitHubUnavailable"
+)
+
 // FactoryRepoStatus is the observed state of a FactoryRepo.
 type FactoryRepoStatus struct {
 	// conditions: Ready is True when the repo is set up and polling works.

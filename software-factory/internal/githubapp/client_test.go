@@ -28,6 +28,8 @@ const (
 type fakeGitHub struct {
 	t           *testing.T
 	installed   bool
+	tokenFails  bool
+	jwtFails    bool
 	mu          sync.Mutex
 	tokenBodies []string // bodies of token requests
 }
@@ -40,12 +42,20 @@ func (f *fakeGitHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if !strings.HasPrefix(auth, "Bearer ") {
 			f.t.Errorf("installation lookup: want a JWT, got %q", auth)
 		}
+		if f.jwtFails {
+			http.Error(w, `{"message":"A JSON web token could not be decoded"}`, http.StatusUnauthorized)
+			return
+		}
 		if !f.installed {
 			http.Error(w, `{"message":"Not Found"}`, http.StatusNotFound)
 			return
 		}
 		respond(w, `{"id": %d}`, testInstall)
 	case r.URL.Path == fmt.Sprintf("/app/installations/%d/access_tokens", testInstall):
+		if f.tokenFails {
+			http.Error(w, `{"message":"Not Found"}`, http.StatusNotFound)
+			return
+		}
 		body, _ := io.ReadAll(r.Body)
 		f.mu.Lock()
 		f.tokenBodies = append(f.tokenBodies, string(body))
@@ -102,7 +112,11 @@ func (f *fakeGitHub) serveIssues(w http.ResponseWriter, r *http.Request) {
 
 func newTestApp(t *testing.T, installed bool) (*App, *fakeGitHub) {
 	t.Helper()
-	fake := &fakeGitHub{t: t, installed: installed}
+	return newTestAppWith(t, &fakeGitHub{t: t, installed: installed})
+}
+
+func newTestAppWith(t *testing.T, fake *fakeGitHub) (*App, *fakeGitHub) {
+	t.Helper()
 	srv := httptest.NewServer(fake)
 	t.Cleanup(srv.Close)
 	app, err := NewApp(testAppID, newRSAKey(t), WithBaseURL(srv.URL))
@@ -213,4 +227,18 @@ func TestBadRepoName(t *testing.T) {
 // respond writes a response body; write errors only matter to the client.
 func respond(w io.Writer, format string, args ...any) {
 	_, _ = fmt.Fprintf(w, format, args...)
+}
+
+func TestAuthErrors(t *testing.T) {
+	ctx := context.Background()
+
+	app, _ := newTestAppWith(t, &fakeGitHub{t: t, jwtFails: true})
+	if _, err := app.Installed(ctx, testRepo); !errors.Is(err, ErrAuth) {
+		t.Errorf("bad JWT: want ErrAuth, got %v", err)
+	}
+
+	app, _ = newTestAppWith(t, &fakeGitHub{t: t, installed: true, tokenFails: true})
+	if _, err := app.Repository(ctx, testRepo); !errors.Is(err, ErrAuth) {
+		t.Errorf("no token: want ErrAuth, got %v", err)
+	}
 }

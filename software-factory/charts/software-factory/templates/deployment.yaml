@@ -30,6 +30,7 @@ spec:
             - --health-probe-bind-address=:8081
             - --github-app-id={{ required "githubApp.id is required" .Values.githubApp.id }}
             - --github-app-key=/etc/factory/github-app/private-key.pem
+            - --poll-interval={{ .Values.pollInterval }}
           ports:
             - name: health
               containerPort: 8081

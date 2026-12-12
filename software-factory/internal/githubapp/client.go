@@ -22,6 +22,10 @@ var ErrNotInstalled = errors.New("the GitHub App is not installed on the repo")
 // ErrNotModified means the list hasn't changed since the given ETag.
 var ErrNotModified = errors.New("not modified")
 
+// ErrAuth means GitHub rejected the App's credentials: a wrong App ID or
+// key, or no installation token could be minted for the repo.
+var ErrAuth = errors.New("GitHub App authentication failed")
+
 // Client is what the controllers need from GitHub. Repos are "owner/name".
 type Client interface {
 	// Installed reports whether the App is installed on the repo.
@@ -122,6 +126,9 @@ func (a *App) installationID(ctx context.Context, repo string) (int64, error) {
 	if isStatus(resp, http.StatusNotFound) {
 		return 0, ErrNotInstalled
 	}
+	if isStatus(resp, http.StatusUnauthorized) {
+		return 0, fmt.Errorf("get installation for %s: %w: %w", repo, ErrAuth, err)
+	}
 	if err != nil {
 		return 0, fmt.Errorf("get installation for %s: %w", repo, err)
 	}
@@ -159,13 +166,16 @@ func (a *App) repoClient(ctx context.Context, repo string) (*github.Client, stri
 	return c, owner, name, nil
 }
 
-// forget drops a repo's cached client, e.g. after the App was uninstalled.
-func (a *App) forget(repo string, err error) {
+// forget drops a repo's cached client when its token can't be minted, e.g.
+// after the App was uninstalled, and marks the error as ErrAuth.
+func (a *App) forget(repo string, err error) error {
 	if _, ok := errors.AsType[*ghinstallation.HTTPError](err); ok {
 		a.mu.Lock()
 		delete(a.repos, repo)
 		a.mu.Unlock()
+		return fmt.Errorf("%w: %w", ErrAuth, err)
 	}
+	return err
 }
 
 // Repository implements Client.
@@ -176,8 +186,7 @@ func (a *App) Repository(ctx context.Context, repo string) (Repository, error) {
 	}
 	r, _, err := c.Repositories.Get(ctx, owner, name)
 	if err != nil {
-		a.forget(repo, err)
-		return Repository{}, fmt.Errorf("get repo %s: %w", repo, err)
+		return Repository{}, fmt.Errorf("get repo %s: %w", repo, a.forget(repo, err))
 	}
 	return Repository{AllowAutoMerge: r.GetAllowAutoMerge()}, nil
 }
@@ -193,8 +202,7 @@ func (a *App) BranchExists(ctx context.Context, repo, branch string) (bool, erro
 		return false, nil
 	}
 	if err != nil {
-		a.forget(repo, err)
-		return false, fmt.Errorf("get branch %s of %s: %w", branch, repo, err)
+		return false, fmt.Errorf("get branch %s of %s: %w", branch, repo, a.forget(repo, err))
 	}
 	return true, nil
 }
@@ -207,8 +215,7 @@ func (a *App) RequiredApprovals(ctx context.Context, repo, branch string) (int, 
 	}
 	rules, _, err := c.Repositories.ListRulesForBranch(ctx, owner, name, branch, &github.ListOptions{PerPage: 100})
 	if err != nil {
-		a.forget(repo, err)
-		return 0, fmt.Errorf("get rules for %s of %s: %w", branch, repo, err)
+		return 0, fmt.Errorf("get rules for %s of %s: %w", branch, repo, a.forget(repo, err))
 	}
 	most := 0
 	if rules != nil {
@@ -230,8 +237,7 @@ func (a *App) LabelExists(ctx context.Context, repo, label string) (bool, error)
 		return false, nil
 	}
 	if err != nil {
-		a.forget(repo, err)
-		return false, fmt.Errorf("get label %q of %s: %w", label, repo, err)
+		return false, fmt.Errorf("get label %q of %s: %w", label, repo, a.forget(repo, err))
 	}
 	return true, nil
 }
@@ -256,8 +262,7 @@ func (a *App) ListLabeledIssues(ctx context.Context, repo, label, etag string) (
 			return nil, etag, ErrNotModified
 		}
 		if err != nil {
-			a.forget(repo, err)
-			return nil, "", fmt.Errorf("list issues of %s: %w", repo, err)
+			return nil, "", fmt.Errorf("list issues of %s: %w", repo, a.forget(repo, err))
 		}
 		if opts.ListOptions.Page == 0 {
 			newETag = resp.Header.Get("ETag")

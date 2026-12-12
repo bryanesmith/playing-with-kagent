@@ -4,6 +4,7 @@ import (
 	"crypto/tls"
 	"flag"
 	"os"
+	"time"
 
 	// Import all Kubernetes client auth plugins (e.g. Azure, GCP, OIDC, etc.)
 	// to ensure that exec-entrypoint and run can make use of them.
@@ -54,10 +55,13 @@ func main() {
 	var enableHTTP2 bool
 	var githubAppID int64
 	var githubAppKeyPath string
+	var pollInterval time.Duration
 	var tlsOpts []func(*tls.Config)
 	flag.Int64Var(&githubAppID, "github-app-id", 0, "The GitHub App's ID.")
 	flag.StringVar(&githubAppKeyPath, "github-app-key", "/etc/factory/github-app/private-key.pem",
 		"Path to the GitHub App's private key (PEM).")
+	flag.DurationVar(&pollInterval, "poll-interval", time.Minute,
+		"How often each FactoryRepo checks its setup and polls for labeled issues.")
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
 		"Use :8443 for HTTPS or :8080 for HTTP, or leave as 0 to disable the metrics service.")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "The address the probe endpoint binds to.")
@@ -90,8 +94,14 @@ func main() {
 		setupLog.Error(nil, "Missing --github-app-id")
 		os.Exit(1)
 	}
-	if _, err := githubapp.LoadPrivateKey(githubAppKeyPath); err != nil {
+	githubAppKey, err := githubapp.LoadPrivateKey(githubAppKeyPath)
+	if err != nil {
 		setupLog.Error(err, "Failed to load the GitHub App private key", "path", githubAppKeyPath)
+		os.Exit(1)
+	}
+	gitHub, err := githubapp.NewApp(githubAppID, githubAppKey)
+	if err != nil {
+		setupLog.Error(err, "Failed to create the GitHub client")
 		os.Exit(1)
 	}
 
@@ -183,8 +193,10 @@ func main() {
 	}
 
 	if err := (&controller.FactoryRepoReconciler{
-		Client: mgr.GetClient(),
-		Scheme: mgr.GetScheme(),
+		Client:       mgr.GetClient(),
+		Scheme:       mgr.GetScheme(),
+		GitHub:       gitHub,
+		PollInterval: pollInterval,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "factoryrepo")
 		os.Exit(1)

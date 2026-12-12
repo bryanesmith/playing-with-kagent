@@ -174,6 +174,8 @@ status:
   conditions:
     - type: Ready
       status: "True"
+      reason: SetUp
+      message: The repo is set up
   lastPollTime: "2026-12-10T15:00:00Z"
   activeRuns: 1
 ```
@@ -317,15 +319,21 @@ re-adding the `factory` label starts over with a new session.
 ```bash
 kubectl -n kagent get factoryrepos              # READY=True, LAST POLL recent
 kubectl -n kagent describe factoryrepo my-app   # conditions and events
+kubectl -n kagent get factoryrepo my-app -o jsonpath='{.status.conditions[?(@.type=="Ready")].message}'
 ```
+
+The operator checks each repo's setup every `pollInterval`, and right away
+when its spec changes. `Ready=False` shows the first problem found, in this
+order:
 
 | `Ready=False` reason | Fix |
 |---|---|
+| `AuthFailed` | GitHub rejected the App's credentials. Check `githubApp.id` and the private key in `factory-github-app` (the key may have been deleted in GitHub) |
 | `AppNotInstalled` | Install the App on the repo |
-| `LabelMissing` | Create the labels |
-| `ApprovalNotRequired` | The repo allows auto-merge, but no `main` rule requires 1 approval |
 | `BaseBranchNotFound` | Fix `baseBranch` |
-| `TokenRefreshFailed` | Check the App installation and the App's private key Secret |
+| `LabelMissing` | Create the labels: `factory` (or the repo's `label`) and `needs-human` |
+| `ApprovalNotRequired` | The repo allows auto-merge, but no rule on the base branch requires at least 1 approval |
+| `GitHubUnavailable` | GitHub returned an error or couldn't be reached; the message has details. Retried every `pollInterval` |
 
 To test end to end, label a small issue `factory` and wait for the factory's
 comment.
@@ -376,7 +384,7 @@ kubectl -n kagent get factoryruns | grep -vE 'Done|Cancelled'              # in 
 | Value | Default | Meaning |
 |---|---|---|
 | `model` | `claude-opus-5-5` | Model in ModelConfig `factory-model`. `claude-haiku-5-5` is much cheaper for testing |
-| `pollInterval` | `60s` | How often each FactoryRepo polls for labeled issues |
+| `pollInterval` | `60s` | How often each FactoryRepo checks its setup and polls for labeled issues |
 | `maxAttempts` | `3` | Attempts per run before `needs-human` |
 | `attemptTimeout` | `30m` | How long an attempt may take before it counts as failed |
 | `githubApp.id` | (required) | The GitHub App's ID |
