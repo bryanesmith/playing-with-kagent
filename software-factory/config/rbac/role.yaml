@@ -49,7 +49,6 @@ rules:
   resources:
   - factoryrepos/finalizers
   - factoryrepos/status
-  - factoryruns/status
   verbs:
   - update
 - apiGroups:
@@ -62,3 +61,10 @@ rules:
   - list
   - update
   - watch
+- apiGroups:
+  - factory.bryanesmith.github.io
+  resources:
+  - factoryruns/status
+  verbs:
+  - patch
+  - update

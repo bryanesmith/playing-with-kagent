@@ -52,7 +52,7 @@ type FactoryRunReconciler struct {
 }
 
 // +kubebuilder:rbac:groups=factory.bryanesmith.github.io,resources=factoryruns,verbs=get;list;watch;update,namespace=kagent
-// +kubebuilder:rbac:groups=factory.bryanesmith.github.io,resources=factoryruns/status,verbs=update,namespace=kagent
+// +kubebuilder:rbac:groups=factory.bryanesmith.github.io,resources=factoryruns/status,verbs=update;patch,namespace=kagent
 // +kubebuilder:rbac:groups=factory.bryanesmith.github.io,resources=factoryrepos,verbs=get;list;watch,namespace=kagent
 // +kubebuilder:rbac:groups=api.kagent.dev,resources=agents,verbs=get;list;watch,namespace=kagent
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch,namespace=kagent
@@ -184,9 +184,8 @@ func (r *FactoryRunReconciler) code(ctx context.Context, run *factoryv1alpha1.Fa
 		if err != nil {
 			return ctrl.Result{}, err
 		}
-		run.Status.SessionID = id
 		log.Info("Created session", "session", id)
-		return ctrl.Result{}, r.Status().Update(ctx, run)
+		return ctrl.Result{}, r.record(ctx, run, func(s *factoryv1alpha1.FactoryRunStatus) { s.SessionID = id })
 
 	case run.Status.TaskID == "":
 		msg, err := r.message(ctx, run)
@@ -199,9 +198,8 @@ func (r *FactoryRunReconciler) code(ctx context.Context, run *factoryv1alpha1.Fa
 			log.Info("Couldn't send the issue yet; retrying", "error", err.Error())
 			return ctrl.Result{RequeueAfter: waitToSend}, nil
 		}
-		run.Status.TaskID = id
 		log.Info("Sent the issue to the agent", "task", id)
-		if err := r.Status().Update(ctx, run); err != nil {
+		if err := r.record(ctx, run, func(s *factoryv1alpha1.FactoryRunStatus) { s.TaskID = id }); err != nil {
 			return ctrl.Result{}, err
 		}
 		if run.Status.TaskID == "" { // dropped by an old CRD: stop, or every retry sends again
@@ -238,6 +236,17 @@ func (r *FactoryRunReconciler) code(ctx context.Context, run *factoryv1alpha1.Fa
 	r.Recorder.Eventf(run, nil, corev1.EventTypeNormal, factoryv1alpha1.ReasonDone, "Code",
 		"The agent pushed %s: %s", run.Status.Branch, result.Title)
 	return ctrl.Result{}, nil
+}
+
+// record saves an ID of something just created in kagent. It patches
+// instead of updating, so it can't fail on a conflict: if the run changed
+// meanwhile (e.g. it was cancelled), the ID is still saved and the session
+// can be cleaned up.
+func (r *FactoryRunReconciler) record(ctx context.Context, run *factoryv1alpha1.FactoryRun,
+	set func(*factoryv1alpha1.FactoryRunStatus)) error {
+	orig := run.DeepCopy()
+	set(&run.Status)
+	return r.Status().Patch(ctx, run, client.MergeFrom(orig))
 }
 
 // message is what the agent gets for an attempt. The system prompt holds

@@ -53,6 +53,9 @@ func (f *fakeAgents) DeleteSession(_ context.Context, id string) error {
 	return nil
 }
 
+// testSession is the first session fakeAgents creates.
+const testSession = "session-1"
+
 func doneTask(reply string) agent.Task {
 	return agent.Task{State: "TASK_STATE_COMPLETED", Done: true, Reply: reply}
 }
@@ -190,7 +193,7 @@ var _ = Describe("FactoryRun Controller", func() {
 		It("creates a session, then sends the issue", func() {
 			addRun(7, coding("", "", time.Now()))
 			reconcileRun(7)
-			Expect(getRun(7).Status.SessionID).To(Equal("session-1"))
+			Expect(getRun(7).Status.SessionID).To(Equal(testSession))
 
 			reconcileRun(7)
 			Expect(getRun(7).Status.TaskID).To(Equal("task-1"))
@@ -205,21 +208,21 @@ var _ = Describe("FactoryRun Controller", func() {
 
 		It("retries sending while the sandbox starts", func() {
 			agents.sendErr = errors.New("unavailable")
-			addRun(7, coding("session-1", "", time.Now()))
+			addRun(7, coding(testSession, "", time.Now()))
 			Expect(reconcileRun(7).RequeueAfter).To(Equal(waitToSend))
 			Expect(getRun(7).Status.TaskID).To(BeEmpty())
 		})
 
 		It("waits while the agent works", func() {
 			agents.task = agent.Task{State: "TASK_STATE_WORKING"}
-			addRun(7, coding("session-1", "task-1", time.Now()))
+			addRun(7, coding(testSession, "task-1", time.Now()))
 			Expect(reconcileRun(7).RequeueAfter).To(Equal(waitForAgent))
 			Expect(getRun(7).Status.Phase).To(Equal(factoryv1alpha1.PhaseCoding))
 		})
 
 		It("records done", func() {
 			agents.task = doneTask("Pushed.\n" + `{"status": "done", "title": "Add a flag", "summary": "- Adds it"}`)
-			addRun(7, coding("session-1", "task-1", time.Now()))
+			addRun(7, coding(testSession, "task-1", time.Now()))
 			Expect(reconcileRun(7).RequeueAfter).To(BeZero())
 
 			run := getRun(7)
@@ -231,7 +234,7 @@ var _ = Describe("FactoryRun Controller", func() {
 
 		It("records blocked as NeedsHuman", func() {
 			agents.task = doneTask(`{"status": "blocked", "question": "Which flag name?"}`)
-			addRun(7, coding("session-1", "task-1", time.Now()))
+			addRun(7, coding(testSession, "task-1", time.Now()))
 			reconcileRun(7)
 			c := needsHuman(getRun(7))
 			Expect(c.Reason).To(Equal(factoryv1alpha1.ReasonBlocked))
@@ -241,7 +244,7 @@ var _ = Describe("FactoryRun Controller", func() {
 		DescribeTable("gives up on a failed attempt",
 			func(task agent.Task, started time.Time, want string) {
 				agents.task = task
-				addRun(7, coding("session-1", "task-1", started))
+				addRun(7, coding(testSession, "task-1", started))
 				reconcileRun(7)
 				c := needsHuman(getRun(7))
 				Expect(c.Reason).To(Equal(factoryv1alpha1.ReasonGaveUp))
@@ -253,29 +256,41 @@ var _ = Describe("FactoryRun Controller", func() {
 		)
 	})
 
+	It("saves a new session ID even if the run was cancelled meanwhile", func() {
+		stale := addRun(7, coding("", "", time.Now()))
+		cancelled := getRun(7)
+		cancelled.Status.Phase = factoryv1alpha1.PhaseCancelled
+		Expect(k8sClient.Status().Update(ctx, cancelled)).To(Succeed())
+
+		Expect(r.record(ctx, stale, func(s *factoryv1alpha1.FactoryRunStatus) { s.SessionID = testSession })).To(Succeed())
+		run := getRun(7)
+		Expect(run.Status.Phase).To(Equal(factoryv1alpha1.PhaseCancelled)) // kept
+		Expect(run.Status.SessionID).To(Equal(testSession))                // so it can be deleted
+	})
+
 	Describe("ending a run", func() {
 		It("deletes the session of a cancelled run", func() {
-			run := addRun(7, coding("session-1", "task-1", time.Now()))
+			run := addRun(7, coding(testSession, "task-1", time.Now()))
 			controllerutil.AddFinalizer(run, SessionFinalizer)
 			Expect(k8sClient.Update(ctx, run)).To(Succeed())
 			run.Status.Phase = factoryv1alpha1.PhaseCancelled
 			Expect(k8sClient.Status().Update(ctx, run)).To(Succeed())
 
 			reconcileRun(7)
-			Expect(agents.deleted).To(Equal([]string{"session-1"}))
+			Expect(agents.deleted).To(Equal([]string{testSession}))
 			run = getRun(7)
 			Expect(run.Status.SessionID).To(BeEmpty())
 			Expect(run.Finalizers).NotTo(ContainElement(SessionFinalizer))
 		})
 
 		It("deletes the session before a deleted run goes", func() {
-			run := addRun(7, coding("session-1", "task-1", time.Now()))
+			run := addRun(7, coding(testSession, "task-1", time.Now()))
 			controllerutil.AddFinalizer(run, SessionFinalizer)
 			Expect(k8sClient.Update(ctx, run)).To(Succeed())
 			Expect(k8sClient.Delete(ctx, run)).To(Succeed())
 
 			reconcileRun(7)
-			Expect(agents.deleted).To(Equal([]string{"session-1"}))
+			Expect(agents.deleted).To(Equal([]string{testSession}))
 			err := k8sClient.Get(ctx, runKey(7), &factoryv1alpha1.FactoryRun{})
 			Expect(err).To(MatchError(ContainSubstring("not found")))
 		})

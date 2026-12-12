@@ -367,6 +367,9 @@ kubectl -n kagent get factoryruns -l factory.bryanesmith.github.io/repo=my-app  
 kubectl -n kagent get factoryruns | grep -vE 'Done|Cancelled'              # in progress
 ```
 
+`REASON` shows why a run is where it is: `Done` (the agent pushed its
+branch), `Blocked` or `GaveUp` (`NeedsHuman`), `NotLabeled` (`Cancelled`).
+
 **Events** (`kubectl -n kagent get events --field-selector involvedObject.kind=FactoryRepo`,
 or `describe`):
 
@@ -376,6 +379,10 @@ or `describe`):
 | FactoryRepo | `RunCreated` | A labeled issue got a new run |
 | FactoryRun | `NotLabeled` | The run was cancelled: its issue was closed or lost the label |
 | FactoryRun | `Restarted` | The issue was labeled again; the run is `Pending` |
+| FactoryRun | `Started` | An attempt started on the run's branch |
+| FactoryRun | `Done` | The agent pushed the branch; the message has the PR title |
+| FactoryRun | `Blocked` (Warning) | The agent asked a question; the message has it |
+| FactoryRun | `GaveUp` (Warning) | The attempt failed: the agent's task ended, its reply had no valid result, or it timed out |
 
 ## Troubleshooting
 **An issue was labeled, but no run started:**
@@ -395,6 +402,12 @@ or `describe`):
 | What the agent did | `kagent agent session get <sessionID> --user-id factory-operator`, or the kagent dashboard. The operator's sessions belong to the user `factory-operator` |
 | Why CI failed | The pull request's Checks tab |
 | What the operator did | Operator logs, filtered by the run name |
+| The operator's kagent sessions | `kubectl -n kagent port-forward svc/kagent-controller 8083`, then `kagent agent session list --user-id factory-operator` |
+
+| Symptom | Cause and fix |
+|---|---|
+| Logs say `unknown field "status.…"` | The CRDs in the cluster are older than the operator. `make deploy` (or `kubectl apply -f charts/software-factory/crds`) updates them |
+| `GaveUp` with "status.taskID wasn't saved" | Same: old CRDs. Update them, then start over |
 
 | Action | How |
 |---|---|
