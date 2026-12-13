@@ -61,7 +61,7 @@ commands from `software-factory/` in a clone of this repo. Steps marked
 | helm | 3.16+ | `brew install helm` |
 | gh | any; logged in with `gh auth login` | `brew install gh` |
 | Go | the version in `go.mod` | `brew install go` |
-| kagent CLI | 1.0.1 | The [official install script](https://kagent.dev/install) |
+| kagent CLI | 1.0.2 | The [official install script](https://kagent.dev/install) |
 | Anthropic API key | | [Anthropic Console](https://console.anthropic.com) |
 
 1. **Create the cluster and install kagent:**

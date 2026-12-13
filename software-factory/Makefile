@@ -7,7 +7,7 @@ KIND_CLUSTER ?= software-factory
 # The coding agent's model for make deploy: cheap while developing.
 MODEL ?= claude-haiku-5-5
 KIND_NODE_IMAGE ?= kindest/node:v1.37.0
-KAGENT_VERSION ?= 1.0.1
+KAGENT_VERSION ?= 1.0.2
 KUBECONFIG := $(HOME)/.kube/software-factory.yaml
 export KUBECONFIG
 
@@ -156,7 +156,7 @@ ENVTEST ?= $(LOCALBIN)/setup-envtest
 GOLANGCI_LINT = $(LOCALBIN)/golangci-lint
 
 ## Tool Versions
-CONTROLLER_TOOLS_VERSION ?= v0.22.0
+CONTROLLER_TOOLS_VERSION ?= v0.23.0
 
 #ENVTEST_VERSION is the controller-runtime version to use for setup-envtest, derived from go.mod
 ENVTEST_VERSION ?= $(shell v='$(call gomodver,sigs.k8s.io/controller-runtime)'; \
