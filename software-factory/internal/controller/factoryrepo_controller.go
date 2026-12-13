@@ -306,6 +306,10 @@ func (r *FactoryRepoReconciler) setPending(ctx context.Context, run *factoryv1al
 // cancel moves a run to Cancelled because its issue lost the label or closed.
 func (r *FactoryRepoReconciler) cancel(ctx context.Context, run *factoryv1alpha1.FactoryRun) error {
 	run.Status.Phase = factoryv1alpha1.PhaseCancelled
+	// Only the cancel reason should show; a question or an earlier result no
+	// longer applies.
+	meta.RemoveStatusCondition(&run.Status.Conditions, factoryv1alpha1.ConditionNeedsHuman)
+	meta.RemoveStatusCondition(&run.Status.Conditions, factoryv1alpha1.ConditionAgentDone)
 	meta.SetStatusCondition(&run.Status.Conditions, metav1.Condition{
 		Type: factoryv1alpha1.ConditionCancelled, Status: metav1.ConditionTrue,
 		Reason:  factoryv1alpha1.ReasonNotLabeled,

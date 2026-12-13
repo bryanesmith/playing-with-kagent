@@ -408,6 +408,23 @@ var _ = Describe("FactoryRepo Controller", func() {
 			Expect(activeRuns()).To(Equal(int32(1)))
 		})
 
+		It("clears a question when it cancels a run", func() {
+			addRunWith(4, factoryv1alpha1.FactoryRunStatus{
+				Phase: factoryv1alpha1.PhaseNeedsHuman,
+				Conditions: []metav1.Condition{{
+					Type: factoryv1alpha1.ConditionNeedsHuman, Status: metav1.ConditionTrue,
+					Reason: factoryv1alpha1.ReasonBlocked, Message: "Which color?",
+					LastTransitionTime: metav1.Now(),
+				}},
+			})
+
+			reconcileWith(&fakeGitHub{})
+
+			run := getRun(4)
+			Expect(run.Status.Phase).To(Equal(factoryv1alpha1.PhaseCancelled))
+			Expect(meta.FindStatusCondition(run.Status.Conditions, factoryv1alpha1.ConditionNeedsHuman)).To(BeNil())
+		})
+
 		It("doesn't cancel runs when the poll fails", func() {
 			addRun(1, factoryv1alpha1.PhaseCoding)
 			reconcileWith(&fakeGitHub{listErr: errors.New("502 Bad Gateway")})
