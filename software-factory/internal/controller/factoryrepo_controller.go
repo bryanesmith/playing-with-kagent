@@ -206,7 +206,10 @@ func (r *FactoryRepoReconciler) poll(ctx context.Context, key types.NamespacedNa
 //   - An issue without a run gets a new Pending run.
 //   - A run whose issue is no longer labeled (or is closed) is cancelled,
 //     except in InReview: the pull request decides those.
-//   - A run cancelled that way restarts when its issue is labeled again.
+//   - A run cancelled that way restarts when its issue is labeled again. A run
+//     cancelled for another reason (its pull request was closed) counts as
+//     cancelled that way once its issue loses the label, so removing and
+//     re-adding the label always starts over.
 func (r *FactoryRepoReconciler) syncRuns(ctx context.Context, repo *factoryv1alpha1.FactoryRepo,
 	issues []githubapp.Issue, polled bool) (int32, error) {
 	log := logf.FromContext(ctx)
@@ -238,6 +241,11 @@ func (r *FactoryRepoReconciler) syncRuns(ctx context.Context, repo *factoryv1alp
 				log.Info("Cancelled run", "run", run.Name, "issue", run.Spec.Issue)
 				r.Recorder.Eventf(run, repo, corev1.EventTypeNormal, factoryv1alpha1.ReasonNotLabeled, "Cancel",
 					"Cancelled: issue #%d is closed or no longer labeled", run.Spec.Issue)
+			}
+		case polled && !labeled[run.Spec.Issue] && run.Status.Phase == factoryv1alpha1.PhaseCancelled &&
+			!cancelledUnlabeled(run):
+			if err = r.cancel(ctx, run); err == nil {
+				log.Info("Run's issue lost the label; it restarts when labeled again", "run", run.Name)
 			}
 		case polled && labeled[run.Spec.Issue] && cancelledUnlabeled(run):
 			if err = r.setPending(ctx, run); err == nil {
@@ -321,7 +329,8 @@ func cancellable(phase factoryv1alpha1.Phase) bool {
 
 // cancelledUnlabeled reports whether a run was cancelled because its issue
 // lost the label. Only those restart when it's labeled again; a run cancelled
-// for another reason (e.g. its pull request was closed) stays cancelled.
+// for another reason (e.g. its pull request was closed) stays cancelled while
+// its issue keeps the label.
 func cancelledUnlabeled(run *factoryv1alpha1.FactoryRun) bool {
 	c := meta.FindStatusCondition(run.Status.Conditions, factoryv1alpha1.ConditionCancelled)
 	return run.Status.Phase == factoryv1alpha1.PhaseCancelled && c != nil &&

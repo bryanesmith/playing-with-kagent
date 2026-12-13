@@ -37,10 +37,6 @@ spec:
     - jsonPath: .status.conditions[?(@.status=="True")].reason
       name: Reason
       type: string
-    - jsonPath: .status.commitSHA
-      name: Commit
-      priority: 1
-      type: string
     - jsonPath: .metadata.creationTimestamp
       name: Age
       type: date
@@ -104,11 +100,6 @@ spec:
                 type: string
               branch:
                 description: branch is the branch the agent pushes to, e.g. factory/42.
-                type: string
-              commitSHA:
-                description: |-
-                  commitSHA is the branch's head commit when the agent last reported
-                  done; required checks run on it. A retry must push a new one.
                 type: string
               conditions:
                 description: conditions give details, e.g. why a run needs a human.

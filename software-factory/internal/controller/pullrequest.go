@@ -22,9 +22,9 @@ const (
 	waitForReview = time.Minute      // InReview, NeedsHuman: merged or closed
 )
 
-// openPR runs once the agent reported done: it checks the agent pushed a
-// new commit, opens the pull request (or reuses the open one, on later
-// attempts), turns on auto-merge, and waits for CI on the new commit.
+// openPR runs once the agent reported done: it opens the pull request (or
+// reuses the open one, on later attempts), turns on auto-merge, and waits for
+// CI on the branch's new head.
 func (r *FactoryRunReconciler) openPR(ctx context.Context, run *factoryv1alpha1.FactoryRun) (ctrl.Result, error) {
 	repo, err := r.repoOf(ctx, run)
 	if err != nil {
@@ -32,21 +32,19 @@ func (r *FactoryRunReconciler) openPR(ctx context.Context, run *factoryv1alpha1.
 	}
 	gh, base, branch := repo.Spec.Repo, repo.Spec.BaseBranch, run.Status.Branch
 
-	head, err := r.GitHub.BranchHead(ctx, gh, branch)
-	if err != nil {
-		return ctrl.Result{}, err
-	}
-	ahead := 1
-	if run.Status.PullRequest == 0 && head != "" {
-		if ahead, err = r.GitHub.CommitsAhead(ctx, gh, base, branch); err != nil {
+	if run.Status.PullRequest == 0 {
+		// GitHub can't open a pull request for a branch that's missing or has
+		// nothing new; without this, the run would be stuck here.
+		ahead, err := r.GitHub.CommitsAhead(ctx, gh, base, branch)
+		if err != nil {
 			return ctrl.Result{}, err
 		}
-	}
-	if head == "" || head == run.Status.CommitSHA || ahead == 0 {
-		return ctrl.Result{}, r.fail(ctx, run,
-			fmt.Sprintf("The agent reported done, but pushed no new commits to %s", branch),
-			fmt.Sprintf("You reported done, but %s has no new commits. Commit your changes, push them to %s, %s",
-				branch, branch, endWithResult))
+		if ahead == 0 {
+			return ctrl.Result{}, r.fail(ctx, run,
+				fmt.Sprintf("The agent reported done, but %s has no commits ahead of %s", branch, base),
+				fmt.Sprintf("You reported done, but %s has no commits ahead of %s. Commit your changes, push them to %s, %s",
+					branch, base, branch, endWithResult))
+		}
 	}
 
 	if run.Status.PullRequest == 0 {
@@ -83,12 +81,12 @@ func (r *FactoryRunReconciler) openPR(ctx context.Context, run *factoryv1alpha1.
 			}
 		}
 	}
-	run.Status.CommitSHA = head
 	run.Status.Phase = factoryv1alpha1.PhaseAwaitingCI
 	return ctrl.Result{RequeueAfter: waitForCI}, r.Status().Update(ctx, run)
 }
 
-// awaitCI waits for the required checks on the run's commit.
+// awaitCI waits for the required checks on the pull request's head commit,
+// whoever pushed it. The commit is logged, and named in events.
 func (r *FactoryRunReconciler) awaitCI(ctx context.Context, run *factoryv1alpha1.FactoryRun) (ctrl.Result, error) {
 	repo, err := r.repoOf(ctx, run)
 	if err != nil {
@@ -101,17 +99,14 @@ func (r *FactoryRunReconciler) awaitCI(ctx context.Context, run *factoryv1alpha1
 	if !pr.Open {
 		return ctrl.Result{}, r.closed(ctx, run, pr)
 	}
-	if pr.HeadSHA != run.Status.CommitSHA { // someone else pushed: CI runs on their commit
-		run.Status.CommitSHA = pr.HeadSHA
-		return ctrl.Result{RequeueAfter: waitForCI}, r.Status().Update(ctx, run)
-	}
 	checks, err := r.GitHub.Checks(ctx, repo.Spec.Repo, repo.Spec.BaseBranch, pr.HeadSHA)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
+	short := pr.HeadSHA[:min(7, len(pr.HeadSHA))]
 	switch checks.State {
 	case githubapp.ChecksFailed:
-		short := pr.HeadSHA[:min(7, len(pr.HeadSHA))]
+		logf.FromContext(ctx).Info("Required check failed", "check", checks.Failed, "commit", pr.HeadSHA)
 		return ctrl.Result{}, r.fail(ctx, run,
 			fmt.Sprintf("The required check %q failed on %s", checks.Failed, short),
 			fmt.Sprintf("The required check %q failed on your last push (%s):\n\n```\n%s\n```\n\nFix it, push to %s, %s",
@@ -123,8 +118,9 @@ func (r *FactoryRunReconciler) awaitCI(ctx context.Context, run *factoryv1alpha1
 	if err := r.Status().Update(ctx, run); err != nil {
 		return ctrl.Result{}, err
 	}
+	logf.FromContext(ctx).Info("Required checks passed", "commit", pr.HeadSHA)
 	r.Recorder.Eventf(run, nil, corev1.EventTypeNormal, "ChecksPassed", "AwaitCI",
-		"Required checks passed on pull request #%d", run.Status.PullRequest)
+		"Required checks passed on pull request #%d (%s)", run.Status.PullRequest, short)
 	return ctrl.Result{RequeueAfter: waitForReview}, nil
 }
 

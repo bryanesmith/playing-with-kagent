@@ -135,8 +135,6 @@ func (f *fakeGitHub) serveRepo(w http.ResponseWriter, r *http.Request) {
 	case r.URL.Path == repoPath+"/issues/7/labels/needs-human" && r.Method == http.MethodDelete:
 		f.unlabeled = append(f.unlabeled, "needs-human")
 		respond(w, `[]`)
-	case r.URL.Path == repoPath+"/branches/factory/7":
-		respond(w, `{"name": "factory/7", "commit": {"sha": "abc"}}`)
 	case r.URL.Path == repoPath+"/actions/jobs/55/logs":
 		w.Header().Set("Location", fmt.Sprintf("http://%s/logs/55", r.Host))
 		w.WriteHeader(http.StatusFound)
@@ -443,14 +441,6 @@ func TestIssueUpdates(t *testing.T) {
 	ctx := context.Background()
 	app, fake := newTestApp(t, true)
 
-	head, err := app.BranchHead(ctx, testRepo, "factory/7")
-	if err != nil || head != "abc" {
-		t.Errorf("BranchHead = %q, %v; want abc", head, err)
-	}
-	head, err = app.BranchHead(ctx, testRepo, "factory/9")
-	if err != nil || head != "" {
-		t.Errorf("BranchHead (missing) = %q, %v; want empty", head, err)
-	}
 	if err := app.Comment(ctx, testRepo, 7, "Hello"); err != nil {
 		t.Fatal(err)
 	}

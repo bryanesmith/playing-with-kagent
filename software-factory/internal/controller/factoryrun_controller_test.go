@@ -27,6 +27,7 @@ type fakeAgents struct {
 	sendErr   error
 	task      agent.Task
 	sessions  int      // sessions created
+	requests  []string // request IDs of session creations
 	sent      []string // messages sent
 	cancelled []string // tasks cancelled
 	deleted   []string // sessions deleted
@@ -39,7 +40,8 @@ func (f *fakeAgents) Cancel(_ context.Context, _, taskID string) error {
 
 var _ agent.Client = (*fakeAgents)(nil)
 
-func (f *fakeAgents) CreateSession(context.Context, types.NamespacedName, string) (string, error) {
+func (f *fakeAgents) CreateSession(_ context.Context, _ types.NamespacedName, requestID string) (string, error) {
+	f.requests = append(f.requests, requestID)
 	f.sessions++
 	return fmt.Sprintf("session-%d", f.sessions), nil
 }
@@ -222,6 +224,29 @@ var _ = Describe("FactoryRun Controller", func() {
 			}
 		})
 
+		It("uses a new session request ID when the run restarts", func() {
+			addRun(7, coding("", "", time.Now().Add(-time.Minute)))
+			reconcileRun(7)
+
+			By("restarting: a new start, no session")
+			run := getRun(7)
+			run.Status.SessionID = ""
+			run.Status.AttemptStartTime = &metav1.Time{Time: time.Now()}
+			Expect(k8sClient.Status().Update(ctx, run)).To(Succeed())
+			reconcileRun(7)
+
+			Expect(agents.requests).To(HaveLen(2))
+			Expect(agents.requests[0]).NotTo(Equal(agents.requests[1]))
+			Expect(agents.requests[1]).To(HavePrefix(string(run.UID) + "-"))
+		})
+
+		It("gives up when no session starts before the timeout", func() {
+			addRun(7, coding("", "", time.Now().Add(-time.Hour)))
+			reconcileRun(7)
+			Expect(needsHuman(getRun(7)).Message).To(ContainSubstring("Couldn't start a kagent session"))
+			Expect(agents.sessions).To(BeZero())
+		})
+
 		It("retries sending while the sandbox starts", func() {
 			agents.sendErr = errors.New("unavailable")
 			addRun(7, coding(testSession, "", time.Now()))
@@ -325,23 +350,22 @@ var _ = Describe("FactoryRun Controller", func() {
 		}
 		withPR := func(phase factoryv1alpha1.Phase) factoryv1alpha1.FactoryRunStatus {
 			s := agentDone()
-			s.Phase, s.PullRequest, s.CommitSHA = phase, 12, testCommit
+			s.Phase, s.PullRequest = phase, 12
 			return s
 		}
 		BeforeEach(func() {
 			agents.task = doneTask(reply)
-			gh.ahead, gh.head = 1, testCommit
+			gh.ahead = 1
 			gh.pr = githubapp.PullRequest{Open: true, HeadSHA: testCommit}
 		})
 
-		It("opens it, turns on auto-merge and waits for CI on the commit", func() {
+		It("opens it, turns on auto-merge and waits for CI", func() {
 			gh.autoMerge = true
 			addRun(7, agentDone())
 			Expect(reconcileRun(7).RequeueAfter).To(Equal(waitForCI))
 			run := getRun(7)
 			Expect(run.Status.Phase).To(Equal(factoryv1alpha1.PhaseAwaitingCI))
 			Expect(run.Status.PullRequest).To(Equal(int32(12)))
-			Expect(run.Status.CommitSHA).To(Equal(testCommit))
 			Expect(gh.openedPRs).To(Equal([]githubapp.NewPullRequest{{Head: "factory/7", Base: "main", Title: testTitle,
 				Body: "- Adds it\n\nCloses #7\n\n---\nOpened by the software factory."}}))
 			Expect(gh.autoMerged).To(Equal([]int{12}))
@@ -377,26 +401,19 @@ var _ = Describe("FactoryRun Controller", func() {
 			reconcileRun(7)
 			run := getRun(7)
 			Expect(run.Status.Attempt).To(Equal(int32(2)))
-			Expect(agents.sent[0]).To(ContainSubstring("factory/7 has no new commits"))
+			Expect(agents.sent[0]).To(ContainSubstring("factory/7 has no commits ahead of main"))
 			Expect(gh.openedPRs).To(BeEmpty())
 		})
 
-		It("on a later attempt, needs a new commit and reuses the pull request", func() {
+		It("on a later attempt, reuses the pull request and re-reads CI", func() {
+			gh.ahead = 0                                  // only checked before the pull request exists
 			status := withPR(factoryv1alpha1.PhaseCoding) // a retry the agent reported done
 			status.Attempt = 2
 			addRun(7, status)
-			reconcileRun(7) // head is still abc
-			Expect(getRun(7).Status.Attempt).To(Equal(int32(3)))
-			Expect(agents.sent[0]).To(ContainSubstring("no new commits"))
-
-			gh.head = "def"
-			run := getRun(7)
-			meta.SetStatusCondition(&run.Status.Conditions, agentDone().Conditions[0])
-			Expect(k8sClient.Status().Update(ctx, run)).To(Succeed())
 			reconcileRun(7)
-			run = getRun(7)
+			run := getRun(7)
 			Expect(run.Status.Phase).To(Equal(factoryv1alpha1.PhaseAwaitingCI))
-			Expect(run.Status.CommitSHA).To(Equal("def"))
+			Expect(run.Status.Attempt).To(Equal(int32(2)))
 			Expect(gh.openedPRs).To(BeEmpty())
 		})
 
@@ -419,15 +436,6 @@ var _ = Describe("FactoryRun Controller", func() {
 			reconcileRun(7)
 			Expect(agents.sent[0]).To(ContainSubstring(`The required check "test" failed on your last push (` + testCommit + `)`))
 			Expect(agents.sent[0]).To(ContainSubstring("--- FAIL: TestFlag"))
-		})
-
-		It("follows a commit someone else pushed", func() {
-			gh.pr.HeadSHA = "def"
-			addRun(7, withPR(factoryv1alpha1.PhaseAwaitingCI))
-			reconcileRun(7)
-			run := getRun(7)
-			Expect(run.Status.CommitSHA).To(Equal("def"))
-			Expect(run.Status.Phase).To(Equal(factoryv1alpha1.PhaseAwaitingCI))
 		})
 
 		It("is Done when merged", func() {

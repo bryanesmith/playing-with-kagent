@@ -63,8 +63,6 @@ type Client interface {
 	// Checks returns the state of the checks the base branch's rules require,
 	// on the commit sha.
 	Checks(ctx context.Context, repo, base, sha string) (Checks, error)
-	// BranchHead returns the branch's head commit; "" if it doesn't exist.
-	BranchHead(ctx context.Context, repo, branch string) (string, error)
 	// Comment comments on an issue or pull request.
 	Comment(ctx context.Context, repo string, number int, body string) error
 	// AddLabel adds a label to an issue.
@@ -513,22 +511,6 @@ func statusState(state string) string {
 		return ChecksFailed
 	}
 	return ChecksPending
-}
-
-// BranchHead implements Client.
-func (a *App) BranchHead(ctx context.Context, repo, branch string) (string, error) {
-	c, owner, name, err := a.repoClient(ctx, repo)
-	if err != nil {
-		return "", err
-	}
-	b, resp, err := c.Repositories.GetBranch(ctx, owner, name, branch, 0)
-	if isStatus(resp, http.StatusNotFound) {
-		return "", nil
-	}
-	if err != nil {
-		return "", fmt.Errorf("get branch %s of %s: %w", branch, repo, a.forget(repo, err))
-	}
-	return b.GetCommit().GetSHA(), nil
 }
 
 // Comment implements Client.

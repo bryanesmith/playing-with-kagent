@@ -229,7 +229,6 @@ status:
   sessionID: 8bd650a8-…        # kagent session, for troubleshooting
   taskID: 1f0c42e7-…           # A2A task of the attempt's message
   branch: factory/42
-  commitSHA: 3f9c1e2…          # the commit CI checks; a retry must push a new one
   pullRequest: 57
   conditions:
     - type: AgentDone          # the agent reported "done"; message = PR title
@@ -250,7 +249,7 @@ session, so the agent remembers its work when it continues.
 | `InReview` | Checks passed; waiting for a human approval and merge |
 | `Done` | The PR merged |
 | `NeedsHuman` | The `NeedsHuman` condition says why: `Blocked` (the agent asked a question; the message has it) or `GaveUp` (`maxAttempts` failed attempts; the message has the last failure) |
-| `Cancelled` | The `Cancelled` condition says why: `NotLabeled` (the issue was closed or lost the label, before `InReview`) or the PR was closed without merging. Labeling the issue again restarts a `NotLabeled` run as `Pending` |
+| `Cancelled` | The `Cancelled` condition says why: `NotLabeled` (the issue was closed or lost the label, before `InReview`) or the PR was closed without merging. Removing the label and adding it again restarts the run as `Pending`. Cancelling never closes the PR: close it yourself if you don't want it |
 
 `spec` can't be changed after creation; `spec.repo` of a FactoryRepo can't
 either.
@@ -295,7 +294,7 @@ remembers what it tried:
 |---|---|
 | A required check fails | The check's name, plus the last ~200 lines of its log (GitHub Actions) or its published output (other CI) |
 | No JSON result, or invalid JSON | The expected format |
-| No new commits on the branch: none ahead of the base, or the same `commitSHA` as the last attempt | "Push your commits to `factory/42`" |
+| Before the PR exists, the branch is missing or has no commits ahead of the base | "Push your commits to `factory/42`" |
 | The agent's task failed or was cancelled | The task's state; "continue" |
 | No reply within `attemptTimeout` | The operator cancels the task first. "Your last attempt timed out; continue" |
 
@@ -307,7 +306,11 @@ operator removes the annotation, and ignores it on runs that aren't
 `NeedsHuman`. Removing and re-adding the `factory` label starts over with a
 new session.
 
-`kubectl -n kagent get factoryruns -o wide` adds the `COMMIT` column.
+**The agent judges each failure** (see the system prompt): if its change
+caused it, it pushes a fix; if not (a flaky test, a CI or network error),
+it pushes an empty commit that re-runs CI and says why; if it's unsure, it
+asks. CI is always read on the PR's head commit, whoever pushed it; the
+operator logs that commit, and events name it.
 
 ## Onboarding
 1. **Configure the repo** as in the user guide's best practices: auto-merge
@@ -409,7 +412,7 @@ or `describe`):
 |---|---|
 | The repo is `Ready` and `LAST POLL` is recent | `kubectl -n kagent get factoryrepos` |
 | The repo is at `maxConcurrentRuns` | `ACTIVE` column; the issue waits for a free slot |
-| Why the operator skipped the issue | `kubectl -n kagent describe factoryrepo my-app` (events), and the factory's comment on the issue |
+| Why the operator skipped the issue | `kubectl -n kagent describe factoryrepo my-app`: the `Ready` condition and events |
 | The operator is healthy | `kubectl -n factory-system logs deploy/factory-operator` |
 
 **A run is stalled or failing:**
@@ -430,7 +433,7 @@ or `describe`):
 | Action | How |
 |---|---|
 | Retry | `kubectl -n kagent annotate factoryrun my-app-42 factory.bryanesmith.github.io/retry=now` |
-| Cancel | Remove the `factory` label from the issue; in `InReview`, close the PR |
+| Cancel | Remove the `factory` label from the issue (an open PR stays open); in `InReview`, close the PR |
 | Start over | Remove the label, wait one `pollInterval`, add it again |
 
 ## Configuration

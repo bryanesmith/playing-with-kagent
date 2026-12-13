@@ -97,11 +97,6 @@ type FactoryRunStatus struct {
 	// +optional
 	Branch string `json:"branch,omitempty"`
 
-	// commitSHA is the branch's head commit when the agent last reported
-	// done; required checks run on it. A retry must push a new one.
-	// +optional
-	CommitSHA string `json:"commitSHA,omitempty"`
-
 	// pullRequest is the pull request number, once opened.
 	// +optional
 	PullRequest int32 `json:"pullRequest,omitempty"`
@@ -122,7 +117,6 @@ type FactoryRunStatus struct {
 // +kubebuilder:printcolumn:name="Attempt",type=integer,JSONPath=`.status.attempt`
 // +kubebuilder:printcolumn:name="PR",type=integer,JSONPath=`.status.pullRequest`
 // +kubebuilder:printcolumn:name="Reason",type=string,JSONPath=`.status.conditions[?(@.status=="True")].reason`
-// +kubebuilder:printcolumn:name="Commit",type=string,JSONPath=`.status.commitSHA`,priority=1
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 
 // FactoryRun is the factory's work on one issue. Created by the operator.

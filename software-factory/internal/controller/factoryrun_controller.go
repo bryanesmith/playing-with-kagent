@@ -187,6 +187,10 @@ func (r *FactoryRunReconciler) code(ctx context.Context, run *factoryv1alpha1.Fa
 		return r.openPR(ctx, run)
 	}
 	if started := run.Status.AttemptStartTime; started != nil && time.Since(started.Time) > r.AttemptTimeout {
+		if run.Status.SessionID == "" { // there's no agent to retry with
+			return ctrl.Result{}, r.needsHuman(ctx, run, factoryv1alpha1.ReasonGaveUp, fmt.Sprintf(
+				"Couldn't start a kagent session within %s; see the operator logs", r.AttemptTimeout))
+		}
 		if run.Status.TaskID != "" {
 			if err := r.Agents.Cancel(ctx, run.Status.SessionID, run.Status.TaskID); err != nil {
 				log.Info("Couldn't cancel the timed-out task", "error", err.Error()) // it may have ended
@@ -199,8 +203,10 @@ func (r *FactoryRunReconciler) code(ctx context.Context, run *factoryv1alpha1.Fa
 
 	switch {
 	case run.Status.SessionID == "":
-		// The request ID makes a retry return the same session.
-		requestID := fmt.Sprintf("%s-%d", run.UID, run.Status.Attempt)
+		// The request ID makes a retry return the same session. The start
+		// time is saved before this step, and is new when the run restarts:
+		// kagent refuses the ID of a deleted session.
+		requestID := sessionRequestID(run)
 		agentKey := types.NamespacedName{Namespace: run.Namespace, Name: agentName(run.Spec.RepoRef)}
 		id, err := r.Agents.CreateSession(ctx, agentKey, requestID)
 		if err != nil {
@@ -264,6 +270,15 @@ func (r *FactoryRunReconciler) code(ctx context.Context, run *factoryv1alpha1.Fa
 	r.Recorder.Eventf(run, nil, corev1.EventTypeNormal, factoryv1alpha1.ReasonDone, "Code",
 		"The agent pushed %s: %s", run.Status.Branch, result.Title)
 	return ctrl.Result{}, nil
+}
+
+// sessionRequestID identifies the session of a run's current start.
+func sessionRequestID(run *factoryv1alpha1.FactoryRun) string {
+	var started int64
+	if run.Status.AttemptStartTime != nil {
+		started = run.Status.AttemptStartTime.Unix()
+	}
+	return fmt.Sprintf("%s-%d", run.UID, started)
 }
 
 // record saves an ID of something just created in kagent. It patches

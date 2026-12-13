@@ -23,7 +23,8 @@ in GitHub.
 7. **The issue closes** when the pull request merges.
 
 To stop the factory working on an issue, remove the `factory` label or
-close the issue. Once the pull request is waiting for review, close the pull
+close the issue; an open pull request stays open, so close it too if you
+don't want it. Once the pull request is waiting for review, close the pull
 request instead. To start over from scratch, remove the label, wait a minute
 for the factory to notice, then add it again.
 

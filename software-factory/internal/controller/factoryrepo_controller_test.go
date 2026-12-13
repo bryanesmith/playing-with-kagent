@@ -46,15 +46,10 @@ type fakeGitHub struct {
 	autoMergeErr error                 // returned by EnableAutoMerge
 	pr           githubapp.PullRequest // returned by PullRequest
 	checks       githubapp.Checks      // returned by Checks
-	head         string                // returned by BranchHead
 	issueLabels  []string              // labels of the issue returned by Issue
 	comments     []string              // comments posted
 	labeled      []string              // labels added
 	unlabeled    []string              // labels removed
-}
-
-func (f *fakeGitHub) BranchHead(context.Context, string, string) (string, error) {
-	return f.head, f.err
 }
 
 func (f *fakeGitHub) Comment(_ context.Context, _ string, _ int, body string) error {
@@ -429,10 +424,24 @@ var _ = Describe("FactoryRepo Controller", func() {
 			Expect(run.Status.Conditions).To(BeEmpty())
 		})
 
-		It("doesn't restart a run cancelled for another reason", func() {
-			addRunWith(1, cancelled("PullRequestClosed"))
+		It("doesn't restart a run cancelled for another reason while its issue keeps the label", func() {
+			addRunWith(1, cancelled(factoryv1alpha1.ReasonPullRequestClosed))
 			reconcileWith(&fakeGitHub{issues: []githubapp.Issue{{Number: 1}}})
 			Expect(getRun(1).Status.Phase).To(Equal(factoryv1alpha1.PhaseCancelled))
+		})
+
+		It("restarts a run cancelled for another reason once its label is removed and re-added", func() {
+			addRunWith(1, cancelled(factoryv1alpha1.ReasonPullRequestClosed))
+			By("removing the label")
+			reconcileWith(&fakeGitHub{})
+			run := getRun(1)
+			Expect(run.Status.Phase).To(Equal(factoryv1alpha1.PhaseCancelled))
+			c := meta.FindStatusCondition(run.Status.Conditions, factoryv1alpha1.ConditionCancelled)
+			Expect(c.Reason).To(Equal(factoryv1alpha1.ReasonNotLabeled))
+
+			By("adding it again")
+			reconcileWith(&fakeGitHub{issues: []githubapp.Issue{{Number: 1}}})
+			Expect(getRun(1).Status.Phase).To(Equal(factoryv1alpha1.PhasePending))
 		})
 
 		It("counts runs that hold a slot in activeRuns", func() {
