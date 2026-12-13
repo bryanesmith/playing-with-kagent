@@ -118,8 +118,8 @@ github.com/joshdk/go-junit v1.0.0 h1:S86cUKIdwBHWwA6xCmFlf3RTLfVXYQfvanM5Uh+K6GE
 github.com/joshdk/go-junit v1.0.0/go.mod h1:TiiV0PqkaNfFXjEiyjWM3XXrhVyCa1K4Zfga6W52ung=
 github.com/json-iterator/go v1.1.12 h1:PV8peI4a0ysnczrg+LtxykD8LfKY9ML6u2jnxaEnrnM=
 github.com/json-iterator/go v1.1.12/go.mod h1:e30LSqwooZae/UwlEbR2852Gd8hjQvJoHmT4TnhNGBo=
-github.com/kagent-dev/kagent/go v0.0.0-20261211213334-f718be28e078 h1:8QQAdI1GsQFVsbA/p2dL/H5GB2f159BtUVxtklzf5FA=
-github.com/kagent-dev/kagent/go v0.0.0-20261211213334-f718be28e078/go.mod h1:NKU6s2dR2gHN4TTLwcr+TvNyhhUmArZ+n/d47FvGyyw=
+github.com/kagent-dev/kagent/go v0.0.0-20261111150159-558e3d761d8e h1:WzkMZ8zGhG+EnmDLSOGHbuIC6nJkgB4GyppZ9Q3h1NI=
+github.com/kagent-dev/kagent/go v0.0.0-20261111150159-558e3d761d8e/go.mod h1:NKU6s2dR2gHN4TTLwcr+TvNyhhUmArZ+n/d47FvGyyw=
 github.com/klauspost/compress v1.20.3 h1:zWNoFqq/lSuYQRim3dUXlXeA0IqwuZGicdG5ZTfY5j4=
 github.com/klauspost/compress v1.20.3/go.mod h1:LUdAzn7YLVvxLpc7y3V1m40wESHTgc1422pwwBSKYuI=
 github.com/kr/pretty v0.3.1 h1:flRD4NNwYAUpkphVc1HcthR4KEIFJ65n8Mw5qdRn3LE=

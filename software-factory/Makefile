@@ -7,7 +7,7 @@ KIND_CLUSTER ?= software-factory
 # The coding agent's model for make deploy: cheap while developing.
 MODEL ?= claude-haiku-5-5
 KIND_NODE_IMAGE ?= kindest/node:v1.37.0
-KAGENT_VERSION ?= 1.0.2
+KAGENT_VERSION ?= 1.0.1
 KUBECONFIG := $(HOME)/.kube/software-factory.yaml
 export KUBECONFIG
 

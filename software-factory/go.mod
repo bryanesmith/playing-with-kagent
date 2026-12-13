@@ -8,7 +8,7 @@ require (
 	github.com/google/go-github/v88 v88.0.0
 	github.com/google/go-github/v93 v93.0.0
 	github.com/google/go-querystring v1.2.0
-	github.com/kagent-dev/kagent/go v0.0.0-20261211213334-f718be28e078
+	github.com/kagent-dev/kagent/go v0.0.0-20261111150159-558e3d761d8e
 	github.com/onsi/ginkgo/v2 v2.37.0
 	github.com/onsi/gomega v1.45.0
 	google.golang.org/grpc v1.85.0
