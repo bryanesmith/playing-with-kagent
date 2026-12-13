@@ -27,7 +27,7 @@ use GitHub (see the user guide).
 |---|---|---|
 | **factory-operator** | Go; built with kubebuilder and controller-runtime | All deterministic logic. **FactoryRepo controller:** checks repo setup, creates the repo's kagent resources, refreshes its GitHub token, polls labeled issues, creates runs, enforces concurrency. **FactoryRun controller:** moves each run through its phases: start the agent, open the PR, watch CI, retry with CI logs, turn on auto-merge where the repo allows it, comment on the issue |
 | **kagent resources** | YAML | Shared, installed by the Helm chart: AgentTemplate `factory-coder` (system prompt: implement the issue, commit, push `factory/<n>`) and ModelConfig `factory-model`. kagent's `claude-default` Harness. Per repo: see [Per-repo resources](#per-repo-resources) |
-| **kagent and Agent Substrate** | Installed with `kagent install` | Run one sandboxed Claude Code session per run attempt |
+| **kagent and Agent Substrate** | Installed with `kagent install` | Run one sandboxed Claude Code session per run; retries reuse it |
 | **GitHub App** | A registration in GitHub; no code | The factory's identity and permissions on GitHub |
 
 - **The agent only uses git.** All GitHub API work (PRs, comments, labels,
@@ -271,9 +271,10 @@ Issue #42: Add a --version flag
 Commits are authored by the App's bot user, so GitHub shows them as the
 App's.
 
-The AgentTemplate's system prompt holds the fixed rules: clone, read the
-repo's `CLAUDE.md`, make the change, commit, push the branch, don't touch
-`.github/workflows/`, and end with a JSON result.
+The AgentTemplate's system prompt holds the fixed rules: clone, continue the
+branch if it exists, read the repo's `CLAUDE.md`, make the change, commit,
+push and verify the push, don't touch `.github/workflows/`, judge each
+failure on a retry, and end with a JSON result.
 
 **The agent ends its reply with one of:**
 
@@ -434,7 +435,7 @@ or `describe`):
 |---|---|
 | Retry | `kubectl -n kagent annotate factoryrun my-app-42 factory.bryanesmith.github.io/retry=now` |
 | Cancel | Remove the `factory` label from the issue (an open PR stays open); in `InReview`, close the PR |
-| Start over | Remove the label, wait one `pollInterval`, add it again |
+| Start over | Remove the label, wait one `pollInterval`, add it again. A new session, but the agent continues from `factory/<n>` if it exists; delete the branch for a clean start |
 
 ## Configuration
 | What | Where | How |
@@ -457,7 +458,7 @@ or `describe`):
 | `githubApp.id` | (required) | The GitHub App's ID |
 | `githubApp.privateKeySecret` | `factory-github-app` | Secret in `factory-system` with `private-key.pem` |
 | `anthropic.apiKeySecret` | `factory-anthropic` | Secret in `kagent` with `ANTHROPIC_API_KEY` |
-| `image.repository`, `image.tag` | `ghcr.io/bryanesmith/factory-operator`, the chart's `appVersion` | Operator image |
+| `image.repository`, `image.tag` | `ghcr.io/bryanesmith/factory-operator`, the chart's `appVersion` | Operator image. Not published yet ([#1](https://github.com/bryanesmith/playing-with-kagent/issues/1)); `make deploy` builds and loads it |
 | `resources` | requests 10m CPU, 64Mi; limit 128Mi | Operator container resources |
 
 ## Security
@@ -476,6 +477,33 @@ or `describe`):
 The factory doesn't track spending. Model usage is billed to the Anthropic
 key in `factory-anthropic`. Use a key in its own Anthropic Console workspace,
 with a spend limit and alerts.
+
+## FAQ
+**Which model should I use?** `claude-opus-5-5` (the default) for real
+work: it handled multi-file features with tests on the first attempt.
+`claude-haiku-5-5` costs far less and is fine for testing the factory, but
+expect more questions and retries.
+
+**Which kagent version?** The factory is tested with kagent 1.0.1, and its
+kagent Go client is pinned to that release.
+
+**What happens if the operator restarts mid-run?** Nothing is lost. A run's
+state is in its status; the new operator picks it up from its phase, and the
+agent keeps working in its kagent session meanwhile.
+
+**I upgraded the chart and runs fail with unknown status fields.** Helm
+doesn't upgrade CRDs; see [Troubleshooting](#troubleshooting).
+
+**How many repos and runs can it handle?** Each repo runs up to
+`maxConcurrentRuns` at once. Each controller reconciles one object at a time,
+and finished FactoryRuns stay until you delete them; both are fine for a
+handful of repos ([#3](https://github.com/bryanesmith/playing-with-kagent/issues/3), [#4](https://github.com/bryanesmith/playing-with-kagent/issues/4)).
+
+**Can issue authors retry a run that gave up?** Not from GitHub yet
+([#2](https://github.com/bryanesmith/playing-with-kagent/issues/2)); use the `retry` annotation.
+
+**Can the agent run the repo's tests?** Not yet: the sandbox has no
+language toolchains and egress only to GitHub ([#5](https://github.com/bryanesmith/playing-with-kagent/issues/5)).
 
 ## Uninstall
 1. **Delete the FactoryRepos.** This cancels their runs and deletes the

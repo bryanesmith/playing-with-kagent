@@ -1576,6 +1576,75 @@ git -c http.https://github.com/.extraHeader="Authorization: Basic $(printf 'x-ac
   clone https://github.com/OWNER/REPO.git
 ```
 
+### Required checks
+**Two kinds of CI results** attach to a commit. A required check in a ruleset
+is just a name (its **context**), matched against either kind:
+
+| | Check run | Commit status |
+|---|---|---|
+| Written by | A GitHub App: GitHub Actions jobs, most modern CI | Anything with a token: older CI, scripts |
+| Name | The run's `name` (for Actions, the job name, e.g. `test`) | The status's `context` |
+| States | `status` queued → in_progress → completed, then a `conclusion` | One `state`: pending, success, failure, error |
+| Details | `output` (title, summary, text); for Actions, the job log | `description` and a `target_url` |
+| API | `GET /repos/{o}/{r}/commits/{sha}/check-runs` | `GET /repos/{o}/{r}/commits/{sha}/status` (combined) |
+
+- **Which checks are required** comes from the rules for the base branch
+  (`GET /repos/{o}/{r}/rules/branches/main`), not from the PR. No required
+  checks means nothing to wait for.
+- **A required check that hasn't reported yet is pending,** not passed: a
+  workflow can take a while to start.
+- **Read checks on the PR's head commit.** A new push resets them.
+- **Passing conclusions** are `success`, `neutral` and `skipped`;
+  everything else (`failure`, `cancelled`, `timed_out`, …) fails.
+- **Actions job logs** come from
+  `GET /repos/{o}/{r}/actions/jobs/{job_id}/logs`, which answers with a
+  redirect to a short-lived **signed URL**. Fetch that URL without the token.
+  An Actions check run's ID is its job's ID.
+
+```mermaid
+flowchart LR
+  R[rules for main] -->|required names| M{each name}
+  CR[check runs on head SHA] --> M
+  ST[statuses on head SHA] --> M
+  M -->|any failed| F[failed + details]
+  M -->|any missing or running| P[pending]
+  M -->|all passed| OK[passed]
+```
+
+The factory's `Checks` (in `internal/githubapp`), trimmed:
+
+```go
+rules, _, _ := c.Repositories.ListRulesForBranch(ctx, owner, name, base, opts)
+for _, r := range rules.RequiredStatusChecks {
+    for _, check := range r.Parameters.RequiredStatusChecks {
+        required = append(required, check.Context)
+    }
+}
+
+runs, _, _ := c.Checks.ListCheckRunsForRef(ctx, owner, name, sha, runOpts)
+for _, run := range runs.CheckRuns {
+    states[run.GetName()] = checkRunState(run) // pending until completed
+}
+combined, _, _ := c.Repositories.GetCombinedStatus(ctx, owner, name, sha, opts)
+for _, st := range combined.Statuses {
+    states[st.GetContext()] = statusState(st.GetState())
+}
+
+// For a failed Actions job: a signed log URL, fetched without the token.
+logURL, _, _ := c.Actions.GetWorkflowJobLogs(ctx, owner, name, run.GetID(), 3)
+resp, _ := http.Get(logURL.String())
+```
+
+From a shell:
+
+```bash
+gh api repos/OWNER/REPO/rules/branches/main \
+  --jq '.[] | select(.type=="required_status_checks") | .parameters.required_status_checks[].context'
+gh api repos/OWNER/REPO/commits/SHA/check-runs --jq '.check_runs[] | [.name, .status, .conclusion] | @tsv'
+gh api repos/OWNER/REPO/commits/SHA/status --jq '.statuses[] | [.context, .state] | @tsv'
+gh run view --job JOB_ID --log | tail -200      # an Actions job's log
+```
+
 ---
 
 ## 14. kagent

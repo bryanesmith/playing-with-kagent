@@ -10,7 +10,9 @@ in GitHub.
 3. **An agent makes the change** on the branch `factory/<issue>`, and the
    factory opens a pull request that closes the issue.
 4. **Required checks run,** if the repo's `main` ruleset has any. If they
-   fail, the agent tries again with the CI output, up to 3 attempts in total.
+   fail, the agent gets the CI output and tries again, up to 3 attempts in
+   total: it fixes its change, re-runs CI if the failure isn't its own (a
+   flaky test), or asks you.
    If they still fail, the factory labels the issue `needs-human` and
    comments. The pull request stays open for you to finish or close.
 5. **You review the pull request.**
@@ -25,8 +27,10 @@ in GitHub.
 To stop the factory working on an issue, remove the `factory` label or
 close the issue; an open pull request stays open, so close it too if you
 don't want it. Once the pull request is waiting for review, close the pull
-request instead. To start over from scratch, remove the label, wait a minute
-for the factory to notice, then add it again.
+request instead. To start over with a fresh agent, remove the label, wait a
+minute for the factory to notice, then add it again. The agent continues from
+the `factory/<issue>` branch if it still exists; delete the branch first for
+a clean start.
 
 ## Labels
 | Label | Set by | Means |
@@ -124,3 +128,29 @@ The factory can't change files under `.github/workflows/`.
 **A `CLAUDE.md` at the repo root** with your conventions: where code goes,
 how to test, what to avoid. The agent reads it before making changes. Keep
 user-facing material in the README.
+
+## FAQ
+**How long does an issue take?** For a small issue, the agent takes a few
+minutes, then CI runs. After that it waits for your review.
+
+**Who can start the factory?** Anyone who can add labels to issues, which
+needs triage access or more. Comments from anyone else never reach the agent.
+
+**Can I push to the factory's branch?** Yes. The factory reads CI on the
+pull request's latest commit, whoever pushed it, and the agent builds on your
+commits if it tries again.
+
+**Why is there a "Re-run CI" commit on my PR?** A required check failed for
+a reason the agent judged wasn't its change, such as a flaky test or a CI
+outage. The empty commit runs CI again; the message says why.
+
+**Can the factory change CI or merge its own PR?** No. It can't change files
+under `.github/workflows/`, and every PR needs a human approval.
+
+**It gave up. Can I make it try again?** Ask an admin to retry the run; it
+continues in the same session. Retrying from GitHub isn't supported yet
+([#2](https://github.com/bryanesmith/playing-with-kagent/issues/2)). Or start over, as described under
+[How it works](#how-it-works).
+
+**Why doesn't the agent run the tests?** Its sandbox has no language
+toolchains yet ([#5](https://github.com/bryanesmith/playing-with-kagent/issues/5)), so CI is its test run. Required checks matter.

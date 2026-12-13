@@ -24,6 +24,9 @@ The guides describe the full design. What works so far:
 | Pull requests: opening, auto-merge, required checks, merged or closed | ✅ |
 | Retries, `needs-human`, issue comments, the `retry` annotation | ✅ |
 
+Planned work is in the repo's
+[issues](https://github.com/bryanesmith/playing-with-kagent/issues).
+
 ## Develop
 | Command | Does |
 |---|---|
